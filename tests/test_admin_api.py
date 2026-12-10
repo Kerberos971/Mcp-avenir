@@ -1,31 +1,21 @@
-"""Tests de l'API d'administration : auth, CRUD comptes, /api/pending."""
-import json
-
+"""Tests de l'API d'administration : auth X-Admin-Password, CRUD comptes, /api/pending."""
 import pytest
 from starlette.testclient import TestClient
 
-ADMIN = {"Authorization": "Bearer test-admin-unitaire"}
+ADMIN = {"X-Admin-Password": "test-admin-unitaire"}
 
 
 @pytest.fixture()
 def client():
     # TestClient sans `with` : pas de lifespan MCP (inutile pour l'API admin)
     import server
-    server.init_db()
-    yield TestClient(server.build_app())
+    yield TestClient(server.app)
 
 
 def test_api_sans_auth_401(client):
     assert client.get("/api/accounts").status_code == 401
     assert client.get("/api/pending").status_code == 401
-
-
-def test_login(client):
-    assert client.post("/api/login", json={"password": "mauvais"}).status_code == 401
-    r = client.post("/api/login", json={"password": "test-admin-unitaire"})
-    assert r.status_code == 200
-    assert r.json()["ok"] is True
-    assert "admin_token" in r.cookies
+    assert client.get("/api/accounts", headers={"X-Admin-Password": "faux"}).status_code == 401
 
 
 def test_crud_comptes(client):
@@ -35,50 +25,58 @@ def test_crud_comptes(client):
         "mail_user": "contact@avenir-service.fr",
         "mail_password": "secret",
         "caldav_url": "https://serveur.test.o2switch.net:2080",
-        "caldav_user": "contact@avenir-service.fr",
-        "caldav_password": "secret",
         "caldav_calendar": "calendar",
         "tz_offset": "-04:00",
-        "signature_html": "<p>Avenir</p>",
-        "enabled": 1,
     }
     r = client.post("/api/accounts", json=payload, headers=ADMIN)
-    assert r.status_code == 200
-    assert r.json()["label"] == "avenir"
-    assert "mail_password" not in r.json()  # jamais renvoyé en clair
-    account_id = r.json()["id"]
+    assert r.status_code == 201
+    assert r.json()["ok"] is True
 
     r = client.post("/api/accounts", json=payload, headers=ADMIN)
-    assert r.status_code == 409  # label unique
+    assert r.status_code == 409  # étiquette unique
+
+    r = client.post("/api/accounts", json={"label": "incomplet"}, headers=ADMIN)
+    assert r.status_code == 400
 
     r = client.get("/api/accounts", headers=ADMIN)
     assert r.status_code == 200
-    assert len(r.json()) == 1
+    comptes = r.json()
+    assert len(comptes) == 1
+    assert comptes[0]["label"] == "avenir"
+    assert "mail_password" not in comptes[0]  # jamais renvoyé
+    account_id = comptes[0]["id"]
 
-    r = client.put(f"/api/accounts/{account_id}", json={"enabled": 0, "tz_offset": "-03:00"}, headers=ADMIN)
+    r = client.put(f"/api/accounts/{account_id}", json={"enabled": 0, "signature_html": "<p>Sig</p>"}, headers=ADMIN)
     assert r.status_code == 200
-    assert r.json()["enabled"] == 0
-    assert r.json()["tz_offset"] == "-03:00"
+    r = client.get("/api/accounts", headers=ADMIN)
+    assert r.json()[0]["enabled"] == 0
+    assert r.json()[0]["signature_html"] == "<p>Sig</p>"
+
+    r = client.put(f"/api/accounts/{account_id}", json={}, headers=ADMIN)
+    assert r.status_code == 400  # rien à mettre à jour
 
     r = client.delete(f"/api/accounts/{account_id}", headers=ADMIN)
-    assert r.status_code == 200
+    assert r.json()["ok"] is True
     assert client.get("/api/accounts", headers=ADMIN).json() == []
-    assert client.delete(f"/api/accounts/{account_id}", headers=ADMIN).status_code == 404
 
 
-def test_api_pending_vide_puis_rempli(client, account, monkeypatch):
+def test_api_pending_liste_et_annule(client, account_en_base, pas_de_reseau):
     import server
     assert client.get("/api/pending", headers=ADMIN).json() == []
-    code = server._store_pending(account, "send", "a@b.fr", "Obj", "Corps")
+    code = server._store_pending(account_en_base, "send", "a@b.fr", "Obj", "Corps")
     pending = client.get("/api/pending", headers=ADMIN).json()
-    assert len(pending) == 1 and pending[0]["code"] == code
+    assert len(pending) == 1
+    assert pending[0]["code"] == code
+    assert pending[0]["body"] == "Corps"
     r = client.post(f"/api/pending/{code}/cancel", headers=ADMIN)
-    assert r.status_code == 200
-    assert r.json()["statut"] == "ANNULE"
+    assert r.status_code == 200 and r.json()["ok"] is True
     assert client.get("/api/pending", headers=ADMIN).json() == []
+    r = client.post(f"/api/pending/{code}/cancel", headers=ADMIN)
+    assert r.json()["ok"] is False  # déjà annulé
 
 
 def test_admin_page_html(client):
     r = client.get("/admin")
     assert r.status_code == 200
-    assert "MCP Avenir" in r.text
+    assert "Avenir Service" in r.text
+    assert "X-Admin-Password" in r.text  # la page envoie bien l'en-tête attendu

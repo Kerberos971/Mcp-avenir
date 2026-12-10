@@ -1,5 +1,5 @@
 """Tests des fonctions pures : _parse_date, _find_folder, décodage, extraction pièces jointes."""
-from datetime import datetime, timezone, timedelta
+from datetime import timezone, timedelta
 from email.message import EmailMessage
 
 
@@ -59,7 +59,6 @@ def test_find_folder_non_trouve():
 
 def test_decode_hdr_et_body_to_text():
     import server
-    from email.header import Header
     assert server._decode_hdr(None) == ""
     assert server._decode_hdr("=?utf-8?b?w6ltaQ==?=") == "émi"
     msg = EmailMessage()
@@ -97,8 +96,6 @@ class FauxIMAPMessage:
 
 
 def test_read_attachment_par_nom_et_position(monkeypatch, account_en_base):
-    import email
-    from email import policy
     import server
     msg = _message_avec_pieces()
     raw = msg.as_bytes()

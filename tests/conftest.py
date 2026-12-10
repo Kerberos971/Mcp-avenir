@@ -36,11 +36,6 @@ def inserer_compte(account):
 
 
 @pytest.fixture()
-def account_en_base(account):
-    return inserer_compte(account)
-
-
-@pytest.fixture()
 def account():
     """Compte factice (dict suffisant : le code n'accède qu'avec acc['champ'])."""
     return {
@@ -62,6 +57,11 @@ def account():
 
 
 @pytest.fixture()
+def account_en_base(account):
+    return inserer_compte(account)
+
+
+@pytest.fixture()
 def account_avec_logo(account):
     import base64
     # PNG 1x1 transparent
@@ -75,3 +75,13 @@ def account_avec_logo(account):
     account["logo_base64"] = png
     account["logo_mime"] = "image/png"
     return account
+
+
+@pytest.fixture()
+def pas_de_reseau(monkeypatch):
+    """Bloque tout accès réseau : _imap / _smtp lèvent immédiatement."""
+    import server
+    def _interdit(*a, **k):
+        raise RuntimeError("réseau interdit pendant les tests")
+    monkeypatch.setattr(server, "_imap", _interdit)
+    monkeypatch.setattr(server, "_smtp", _interdit)

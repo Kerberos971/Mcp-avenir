@@ -465,550 +465,474 @@ def read_attachment(uid: int, attachment: str, account: str = "", folder: str = 
             for enc in ("utf-8", "latin-1"):
                 try:
                     return _truncate(payload.decode(enc), filename, max_chars)
-                except UnicodeDecodeError:                    continue
+                except UnicodeDecodeError:
+                    continue
         if mimetype.startswith("image/"):
             if os.environ.get("MISTRAL_API_KEY"):
                 return _ocr_mistral(payload, filename, max_chars)
             return "Image jointe : définissez MISTRAL_API_KEY pour activer l'OCR."
         return (f"Format non supporté pour la lecture : {filename} ({mimetype}). "
-                "Formats lus : PDF, DOCX, XLSX, CSV, texte, images (OCR si MISTRAL_API_KEY).")
+                "Formats lus : PDF, DOCX, XLSX, CSV, texte, images (OCR).")
     except Exception as e:
-        return f"Erreur de lecture de {filename} : {e}"
+        return f"Erreur à la lecture de {filename} : {e}"
 
 def _truncate(text: str, filename: str, max_chars: int) -> str:
-    """Tronque un texte extrait de pièce jointe à max_chars caractères."""
-    if len(text) <= max_chars:
-        return text
-    return (text[:max_chars]
-            + f"\n… [tronqué à {max_chars} caractères sur {len(text)} au total "
-              f"— pièce « {filename} » ; augmentez max_chars pour lire la suite]")
+    text = text.strip()
+    if len(text) > max_chars:
+        return f"[{filename} - extrait, {len(text)} caractères au total]\n" + text[:max_chars] + "\n[...tronqué]"
+    return f"[{filename}]\n{text}"
 
 def _ocr_mistral(payload: bytes, filename: str, max_chars: int) -> str:
-    """OCR d'un PDF scanné ou d'une image via l'API Mistral (MISTRAL_API_KEY)."""
-    import base64
-    import urllib.request
-    api_key = os.environ.get("MISTRAL_API_KEY")
-    if not api_key:
-        return "OCR indisponible : MISTRAL_API_KEY non définie."
-    lower = (filename or "").lower()
-    mime = "application/pdf" if lower.endswith(".pdf") else "image/png"
-    data_url = f"data:{mime};base64," + base64.b64encode(payload).decode()
-    body = json.dumps({
-        "model": "mistral-ocr-latest",
-        "document": {"type": "document_url", "document_url": data_url},
-    }).encode()
+    """OCR des PDF scannés et images via l'API Mistral (https://api.mistral.ai/v1/ocr)."""
+    import base64, urllib.request
+    key = os.environ["MISTRAL_API_KEY"]
+    if filename.lower().endswith(".pdf"):
+        body = json.dumps({
+            "model": "mistral-ocr",
+            "document": {"type": "document_url", "document_url": "data:application/pdf;base64," + base64.b64encode(payload).decode()},
+        }).encode()
+    else:
+        body = json.dumps({
+            "model": "mistral-ocr",
+            "image": {"type": "image_url", "image_url": "data:image/png;base64," + base64.b64encode(payload).decode()},
+        }).encode()
     req = urllib.request.Request(
-        "https://api.mistral.ai/v1/ocr",
-        data=body,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        "https://api.mistral.ai/v1/ocr", data=body,
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
     )
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            result = json.loads(resp.read().decode())
-        text = "\n".join(page.get("markdown", "") for page in result.get("pages", []))
-        return _truncate(text.strip() or "OCR : aucun texte reconnu.", filename, max_chars)
-    except Exception as e:
-        return f"Erreur OCR Mistral pour {filename} : {e}"
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        result = json.loads(resp.read())
+    text = "\n".join(page.get("markdown", "") for page in result.get("pages", []))
+    return _truncate(text, filename + " (OCR)", max_chars)
 
-# ------------------------------------------------------------------ outils MCP : envoi
-
-def _do_confirm(code: str) -> str:
-    """Envoie réellement l'e-mail en attente (logique métier, sans couche MCP)."""
-    with db() as conn:
-        row = conn.execute("SELECT * FROM pending_sends WHERE code = ?", (code,)).fetchone()
-    if not row:
-        return json.dumps({"statut": "ERREUR", "detail": f"Code {code} introuvable (déjà confirmé, annulé ou expiré)."}, ensure_ascii=False)
-    expires = datetime.fromisoformat(row["expires_at"])
-    if expires.tzinfo is None:
-        expires = expires.replace(tzinfo=timezone.utc)
-    if datetime.now(timezone.utc) > expires:
-        with db() as conn:
-            conn.execute("DELETE FROM pending_sends WHERE code = ?", (code,))
-        return json.dumps({"statut": "ERREUR", "detail": f"Code {code} expiré (plus de 48 h). Repréparez l'e-mail avec prepare_send / prepare_reply."}, ensure_ascii=False)
-    with db() as conn:
-        acc = conn.execute("SELECT * FROM accounts WHERE id = ?", (row["account_id"],)).fetchone()
-    if not acc:
-        return json.dumps({"statut": "ERREUR", "detail": "Compte associé introuvable."}, ensure_ascii=False)
-    msg = _compose(acc, row["body"], row["subject"], row["to_addr"], cc=row["cc"],
-                   bcc=row["bcc"], in_reply_to=row["in_reply_to"], references=row["references_"])
-    smtp = _smtp(acc)
+@mcp.tool()
+def mark_email(uid: int, seen: bool = True, account: str = "", folder: str = "INBOX") -> str:
+    """Marque un e-mail lu/non lu."""
+    acc = get_account(account or None)
+    imap = _imap(acc)
     try:
-        smtp.send_message(msg)
+        imap.select(folder)
+        imap.uid("store", str(uid), "+FLAGS" if seen else "-FLAGS", "(\\Seen)")
+        return "OK"
     finally:
-        smtp.quit()
-    _save_sent_copy(acc, msg)
-    with db() as conn:
-        conn.execute("DELETE FROM pending_sends WHERE code = ?", (code,))
-    return json.dumps({
-        "statut": "ENVOYE",
-        "code": code,
-        "de": acc["mail_user"],
-        "a": row["to_addr"],
-        "objet": row["subject"],
-        "archive_dans": "Sent (best-effort)",
-    }, ensure_ascii=False, indent=1)
+        imap.logout()
 
-def _do_cancel(code: str) -> str:
-    """Annule un envoi en attente (logique métier, sans couche MCP)."""
-    with db() as conn:
-        cur = conn.execute("DELETE FROM pending_sends WHERE code = ?", (code,))
-    if cur.rowcount:
-        return json.dumps({"statut": "ANNULE", "code": code}, ensure_ascii=False)
-    return json.dumps({"statut": "ERREUR", "detail": f"Code {code} introuvable."}, ensure_ascii=False)
-
-def _pending_list() -> list:
-    """Envois en attente non expirés (purge au passage les expirés)."""
-    now = datetime.now(timezone.utc)
-    with db() as conn:
-        rows = conn.execute("SELECT * FROM pending_sends ORDER BY created_at").fetchall()
-    out = []
-    for row in rows:
-        expires = datetime.fromisoformat(row["expires_at"])
-        if expires.tzinfo is None:
-            expires = expires.replace(tzinfo=timezone.utc)
-        if expires < now:
-            with db() as conn:
-                conn.execute("DELETE FROM pending_sends WHERE code = ?", (row["code"],))
-            continue
-        out.append({
-            "code": row["code"], "compte_id": row["account_id"], "type": row["kind"],
-            "a": row["to_addr"], "cc": row["cc"], "objet": row["subject"],
-            "corps": row["body"], "cree_le": row["created_at"], "expire_le": row["expires_at"],
-        })
-    return out
+# ------------------------------------------------- outils MCP : envoi avec validation
 
 @mcp.tool()
 def prepare_send(to: str, subject: str, body: str, account: str = "", cc: str = "", bcc: str = "") -> str:
-    """Prépare un e-mail SANS l'envoyer : aperçu + code CONF-XXXX, copie dans Brouillons.
-    Aucun e-mail ne part sans confirm_send(code) après accord explicite du client."""
+    """PREPARE un e-mail sans l'envoyer. Retourne un aperçu avec un code de confirmation.
+    L'e-mail ne partira QUE si le client confirme, via confirm_send(code).
+    Toujours : montrer l'aperçu au client, obtenir sa confirmation explicite, puis confirmer.
+    Une copie est déposée dans ses Brouillons."""
     acc = get_account(account or None)
-    code = _store_pending(acc, "send", to, subject, body, cc=cc, bcc=bcc)
-    msg = _compose(acc, body, subject, to, cc=cc, bcc=bcc)
-    _save_draft_copy(acc, msg)
+    code = _store_pending(acc, "send", to, subject, body, cc, bcc)
+    _save_draft_copy(acc, _compose(acc, body, subject, to, cc, bcc))
     return _preview(acc, code, to, subject, body, cc)
 
 @mcp.tool()
-def prepare_reply(uid: int, body: str, account: str = "", folder: str = "INBOX", cc: str = "") -> str:
-    """Prépare une réponse à l'e-mail d'UID donné (sans l'envoyer) : Re:, In-Reply-To, References."""
+def prepare_reply(uid: int, body: str, account: str = "", folder: str = "INBOX", reply_all: bool = False) -> str:
+    """PREPARE une réponse à un e-mail (UID) sans l'envoyer. Retourne un aperçu avec un code.
+    L'e-mail ne partira QUE si le client confirme via confirm_send(code).
+    Toujours : montrer l'aperçu, obtenir sa confirmation explicite, puis confirmer."""
     acc = get_account(account or None)
     imap = _imap(acc)
     try:
         imap.select(folder, readonly=True)
         typ, data = imap.uid("fetch", str(uid), "(RFC822)")
         if typ != "OK" or not data or not data[0]:
-            return "E-mail introuvable."
-        msg = email.message_from_bytes(data[0][1], policy=policy.default)
+            return "E-mail original introuvable."
+        original = email.message_from_bytes(data[0][1], policy=policy.default)
     finally:
         imap.logout()
-    to = parseaddr(_decode_hdr(msg.get("From")))[1]
-    subject = _decode_hdr(msg.get("Subject")) or ""
-    if not subject.lower().startswith("re:"):
-        subject = "Re: " + subject
-    message_id = msg.get("Message-ID", "")
-    code = _store_pending(acc, "reply", to, subject, body, cc=cc,
-                          in_reply_to=message_id, references=message_id)
-    mail = _compose(acc, body, subject, to, cc=cc, in_reply_to=message_id, references=message_id)
-    _save_draft_copy(acc, mail)
-    return _preview(acc, code, to, subject, body, cc)
+    to_addr = _decode_hdr(original.get("Reply-To") or original.get("From"))
+    subject = "Re: " + _decode_hdr(original.get("Subject"))
+    cc = ""
+    if reply_all:
+        others = [a for a in (_decode_hdr(original.get("To")) + "," + _decode_hdr(original.get("Cc"))).split(",") if a.strip()]
+        cc = ", ".join(dict.fromkeys(a.strip() for a in others if parseaddr(a)[1].lower() != acc["mail_user"].lower()))
+    full_body = body + f"\n\n----- Message d'origine -----\nDe : {to_addr}\nObjet : {subject}\n\n{_body_to_text(original)}"
+    code = _store_pending(acc, "reply", to_addr, subject, full_body, cc,
+                          in_reply_to=original.get("Message-ID", "") or "",
+                          references=original.get("Message-ID", "") or "")
+    _save_draft_copy(acc, _compose(acc, full_body, subject, to_addr, cc,
+                                    in_reply_to=original.get("Message-ID", "") or "",
+                                    references=original.get("Message-ID", "") or ""))
+    return _preview(acc, code, to_addr, subject, full_body, cc)
 
 @mcp.tool()
-def confirm_send(code: str) -> str:
-    """Envoie réellement l'e-mail en attente du code CONF-XXXX (après confirmation explicite)."""
-    return _do_confirm(code)
+def confirm_send(code: str, account: str = "") -> str:
+    """ENVOIE un e-mail préparé. N'appeler QUE si le client a explicitement confirmé
+    l'aperçu correspondant à ce code (CONF-XXXXX). Sinon, utiliser cancel_send."""
+    acc = get_account(account or None)
+    with db() as conn:
+        row = conn.execute("SELECT * FROM pending_sends WHERE code = ?", (code,)).fetchone()
+        if not row:
+            return f"Aucun envoi en attente avec le code {code}. Liste : list_pending."
+        if row["account_id"] != acc["id"]:
+            return "Code rattaché à un autre compte."
+        if row["expires_at"] < datetime.now().isoformat():
+            conn.execute("DELETE FROM pending_sends WHERE code = ?", (code,))
+            return "Ce code a expiré (48 h). Reprenez avec prepare_send."
+    msg = _compose(acc, row["body"], row["subject"], row["to_addr"], row["cc"], row["bcc"],
+                   row["in_reply_to"], row["references_"])
+    with _smtp(acc) as smtp:
+        smtp.send_message(msg)
+    _save_sent_copy(acc, msg)
+    with db() as conn:
+        conn.execute("DELETE FROM pending_sends WHERE code = ?", (code,))
+    return f"E-mail envoyé à {row['to_addr']} depuis {acc['label']} ({acc['mail_user']}). Objet : {row['subject']}"
 
 @mcp.tool()
 def cancel_send(code: str) -> str:
-    """Annule l'envoi en attente du code CONF-XXXX."""
-    return _do_cancel(code)
+    """Annule un envoi préparé (refus ou hésitation du client)."""
+    with db() as conn:
+        cur = conn.execute("DELETE FROM pending_sends WHERE code = ?", (code,))
+    return f"Envoi {code} annulé." if cur.rowcount else f"Aucun envoi en attente avec le code {code}."
 
 @mcp.tool()
-def list_pending() -> str:
-    """Liste les envois en attente de confirmation (purge ceux expirés depuis plus de 48 h)."""
-    return json.dumps(_pending_list(), ensure_ascii=False, indent=1)
+def list_pending(account: str = "") -> str:
+    """Liste les e-mails préparés en attente de confirmation, avec leur code."""
+    with db() as conn:
+        if account:
+            rows = conn.execute(
+                "SELECT p.code, a.label, p.to_addr, p.subject, p.created_at, p.expires_at "
+                "FROM pending_sends p JOIN accounts a ON a.id = p.account_id WHERE a.label = ?", (account,)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT p.code, a.label, p.to_addr, p.subject, p.created_at, p.expires_at "
+                "FROM pending_sends p JOIN accounts a ON a.id = p.account_id").fetchall()
+    return json.dumps([dict(r) for r in rows], ensure_ascii=False, indent=1)
 
 # ------------------------------------------------------------------ outils MCP : agenda
 
 def _calendar(acc: sqlite3.Row):
-    """Retourne l'objet calendrier CalDAV du compte (par nom, sinon le premier)."""
-    client = DAVClient(url=acc["caldav_url"], username=acc["caldav_user"],
-                       password=acc["caldav_password"])
+    if not acc["caldav_url"]:
+        raise RuntimeError(f"Pas de calendrier CalDAV configuré pour « {acc['label']} ».")
+    client = DAVClient(url=acc["caldav_url"], username=acc["caldav_user"], password=acc["caldav_password"])
     principal = client.principal()
-    calendars = principal.calendars()
-    name = (acc["caldav_calendar"] or "calendar").lower()
-    for cal in calendars:
-        if name in str(cal.name).lower():
+    for cal in principal.calendars():
+        if acc["caldav_calendar"].lower() in str(cal.url).lower():
             return cal
-    if calendars:
-        return calendars[0]
-    return principal.make_calendar(name=acc["caldav_calendar"] or "calendar")
-
-def _ics_escape(value: str) -> str:
-    return (value.replace("\\", "\\\\").replace(";", "\\;")
-                 .replace(",", "\\,").replace("\n", "\\n"))
-
-def _fmt_utc(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    calendars = principal.calendars()
+    if not calendars:
+        raise RuntimeError("Aucun calendrier CalDAV trouvé (vérifiez l'URL :2080 et les identifiants).")
+    return calendars[0]
 
 @mcp.tool()
-def list_events(account: str = "", days: int = 30) -> str:
-    """Liste les événements CalDAV des prochains `days` jours (défaut 30)."""
+def list_events(start: str, end: str, account: str = "") -> str:
+    """Liste les événements de l'agenda entre deux dates (YYYY-MM-DD ou YYYY-MM-DD HH:MM)."""
     acc = get_account(account or None)
     tz = local_tz(acc["tz_offset"])
-    cal = _calendar(acc)
-    start = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)
-    end = start + timedelta(days=days + 1)
+    events = _calendar(acc).search(start=_parse_date(start, tz), end=_parse_date(end, tz), event=True, expand=True)
     results = []
-    for ev in cal.date_search(start=start, end=end, expand=True):
-        try:
-            vevent = ev.vobject_instance.vevent
-            dtstart = vevent.dtstart.value
-            dtend = getattr(vevent, "dtend", None)
+    for ev in events:
+        for comp in ev.icalendar_instance.walk("VEVENT"):
             results.append({
-                "uid": str(getattr(vevent, "uid", {}).value if getattr(vevent, "uid", None) else ""),
-                "resume": str(getattr(vevent, "summary", {}).value if getattr(vevent, "summary", None) else ""),
-                "debut": str(dtstart),
-                "fin": str(dtend.value) if dtend is not None else "",
-                "lieu": str(getattr(vevent, "location", {}).value if getattr(vevent, "location", None) else ""),
-                "description": str(getattr(vevent, "description", {}).value if getattr(vevent, "description", None) else ""),
+                "uid": str(comp.get("UID", "")),
+                "summary": str(comp.get("SUMMARY", "")),
+                "start": str(comp.get("DTSTART").dt if comp.get("DTSTART") else ""),
+                "end": str(comp.get("DTEND").dt if comp.get("DTEND") else ""),
+                "location": str(comp.get("LOCATION", "")),
+                "description": str(comp.get("DESCRIPTION", "")),
+                "attendees": [str(a) for a in comp.get("ATTENDEE", [])],
             })
-        except Exception:
-            continue
-    results.sort(key=lambda e: e["debut"])
+    results.sort(key=lambda e: e["start"])
     return json.dumps(results, ensure_ascii=False, indent=1)
 
 @mcp.tool()
 def create_event(summary: str, start: str, end: str, account: str = "",
-                 description: str = "", location: str = "") -> str:
-    """Crée un événement dans l'agenda CalDAV du compte.
-    start / end : 'YYYY-MM-DD' ou 'YYYY-MM-DD HH:MM' (fuseau du compte)."""
+                 description: str = "", location: str = "", attendees: str = "") -> str:
+    """Crée un événement dans l'agenda partagé (synchronisé iPhone).
+    attendees : e-mails séparés par des virgules."""
     acc = get_account(account or None)
     tz = local_tz(acc["tz_offset"])
-    dt_start = _parse_date(start, tz)
-    dt_end = _parse_date(end, tz)
-    if dt_end <= dt_start:
-        raise ValueError("La fin doit être après le début.")
-    uid = make_msgid(domain="mcp-avenir.local").strip("<>")
-    ics = (
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//mcp-avenir//FR\r\n"
-        "BEGIN:VEVENT\r\n"
-        f"UID:{uid}\r\n"
-        f"DTSTAMP:{_fmt_utc(datetime.now(timezone.utc))}\r\n"
-        f"DTSTART:{_fmt_utc(dt_start)}\r\n"
-        f"DTEND:{_fmt_utc(dt_end)}\r\n"
-        f"SUMMARY:{_ics_escape(summary)}\r\n"
-        + (f"DESCRIPTION:{_ics_escape(description)}\r\n" if description else "")
-        + (f"LOCATION:{_ics_escape(location)}\r\n" if location else "")
-        + "END:VEVENT\r\nEND:VCALENDAR\r\n"
-    )
     cal = _calendar(acc)
-    cal.save_event(ics)
-    return json.dumps({
-        "statut": "EVENEMENT CREE",
-        "compte": acc["label"],
-        "calendrier": acc["caldav_calendar"],
-        "resume": summary,
-        "debut": dt_start.isoformat(),
-        "fin": dt_end.isoformat(),
-        "uid": uid,
-    }, ensure_ascii=False, indent=1)
+    ev = cal.save_event(
+        dtstart=_parse_date(start, tz), dtend=_parse_date(end, tz),
+        summary=summary, description=description, location=location,
+    )
+    addrs = [a.strip() for a in attendees.split(",") if a.strip()]
+    if addrs:
+        comp = ev.icalendar_instance.walk("VEVENT")[0]
+        for a in addrs:
+            comp.add("ATTENDEE", f"mailto:{a}")
+        ev.save()
+    return f"Événement « {summary} » créé le {start}."
 
 @mcp.tool()
-def account_test(account: str = "") -> str:
-    """Diagnostic d'un compte : IMAP 993, SMTP 465, dossiers Brouillons/Sent réels, calendriers CalDAV."""
+def delete_event(uid: str, account: str = "") -> str:
+    """Supprime un événement par son UID."""
+    _calendar(get_account(account or None)).event_by_uid(uid).delete()
+    return f"Événement {uid} supprimé."
+
+@mcp.tool()
+def find_free_slots(day: str, account: str = "", from_hour: int = 8, to_hour: int = 19, slot_minutes: int = 60) -> str:
+    """Trouve les créneaux libres d'une journée (YYYY-MM-DD)."""
     acc = get_account(account or None)
-    rapport = {"compte": acc["label"], "mail_user": acc["mail_user"], "mail_host": acc["mail_host"]}
+    tz = local_tz(acc["tz_offset"])
+    day_dt = _parse_date(day, tz)
+    busy = []
+    for ev in _calendar(acc).search(start=day_dt.replace(hour=0), end=day_dt.replace(hour=23, minute=59), event=True):
+        for comp in ev.icalendar_instance.walk("VEVENT"):
+            if comp.get("DTSTART") and comp.get("DTEND"):
+                busy.append((comp["DTSTART"].dt, comp["DTEND"].dt))
+    free, cursor = [], day_dt.replace(hour=from_hour)
+    while cursor + timedelta(minutes=slot_minutes) <= day_dt.replace(hour=to_hour):
+        slot_end = cursor + timedelta(minutes=slot_minutes)
+        if not any(cursor < b and slot_end > a for a, b in busy):
+            free.append(cursor.strftime("%H:%M"))
+        cursor += timedelta(minutes=slot_minutes)
+    return json.dumps({"day": day, "busy": [[str(a), str(b)] for a, b in busy], "free_slots": free})
+
+@mcp.tool()
+def list_accounts() -> str:
+    """Liste les comptes configurés (étiquettes), pour le paramètre account des autres outils."""
+    with db() as conn:
+        rows = conn.execute("SELECT label, mail_user, enabled FROM accounts ORDER BY id").fetchall()
+    return json.dumps([dict(r) for r in rows], ensure_ascii=False)
+
+# -------------------------------------------------------------- API d'administration
+
+async def _check_admin(request: Request) -> bool:
+    return request.headers.get("X-Admin-Password") == ADMIN_PASSWORD
+
+async def accounts_api(request: Request):
+    if not await _check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id, label, mail_host, mail_user, caldav_url, caldav_user, caldav_calendar, "
+            "tz_offset, enabled, signature_html, (logo_base64 != '') AS has_logo FROM accounts ORDER BY id"
+        ).fetchall()
+    return JSONResponse([dict(r) for r in rows])
+
+async def account_create(request: Request):
+    if not await _check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    data = await request.json()
+    required = ["label", "mail_host", "mail_user", "mail_password"]
+    if not all(data.get(f) for f in required):
+        return JSONResponse({"error": f"Champs requis : {', '.join(required)}"}, status_code=400)
     try:
-        imap = _imap(acc)
-        try:
-            rapport["imap_993"] = "OK"
-            rapport["dossier_brouillons"] = _find_folder(imap, ("draft", "brouillon")) or "NON TROUVE"
-            rapport["dossier_sent"] = _find_folder(imap, ("sent", "envoy")) or "NON TROUVE"
-            typ, data = imap.list()
-            rapport["dossiers_bruts"] = [re.search(rb' "?([^" /]+)"?$', l or b"").group(1).decode()
-                                         for l in (data or []) if re.search(rb' "?([^" /]+)"?$', l or b"")]
-        finally:
-            imap.logout()
-    except Exception as e:
-        rapport["imap_993"] = f"ECHEC : {e}"
-    try:
-        smtp = _smtp(acc)
-        smtp.quit()
-        rapport["smtp_465"] = "OK"
-    except Exception as e:
-        rapport["smtp_465"] = f"ECHEC : {e}"
-    if acc["caldav_url"]:
-        try:
-            client = DAVClient(url=acc["caldav_url"], username=acc["caldav_user"],
-                               password=acc["caldav_password"])
-            calendars = client.principal().calendars()
-            rapport["caldav"] = "OK"
-            rapport["calendriers_disponibles"] = [str(c.name) for c in calendars]
-            rapport["calendrier_configure"] = acc["caldav_calendar"]
-        except Exception as e:
-            rapport["caldav"] = f"ECHEC : {e}"
-    return json.dumps(rapport, ensure_ascii=False, indent=1)
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO accounts (label, mail_host, mail_user, mail_password, caldav_url, caldav_user, "
+                "caldav_password, caldav_calendar, tz_offset) VALUES (?,?,?,?,?,?,?,?,?)",
+                (data["label"], data["mail_host"], data["mail_user"], data["mail_password"],
+                 data.get("caldav_url", ""), data.get("caldav_user", data["mail_user"]),
+                 data.get("caldav_password", data["mail_password"]),
+                 data.get("caldav_calendar", "calendar"), data.get("tz_offset", "+01:00")),
+            )
+    except sqlite3.IntegrityError:
+        return JSONResponse({"error": "Cette étiquette existe déjà"}, status_code=409)
+    return JSONResponse({"ok": True}, status_code=201)
 
-# ------------------------------------------------------------------ API d'administration
-
-import hmac
-import hashlib
-
-def _admin_token() -> str:
-    return hmac.new(MCP_TOKEN.encode(), ADMIN_PASSWORD.encode(), hashlib.sha256).hexdigest()
-
-def _admin_ok(request: Request) -> bool:
-    if request.headers.get("authorization", "") == f"Bearer {ADMIN_PASSWORD}":
-        return True
-    return secrets.compare_digest(request.cookies.get("admin_token", ""), _admin_token())
-
-ACCOUNT_FIELDS = ("label", "mail_host", "mail_user", "mail_password", "caldav_url",
-                  "caldav_user", "caldav_password", "caldav_calendar", "tz_offset",
-                  "signature_html", "logo_base64", "logo_mime", "enabled")
-
-async def api_login(request: Request):
+async def account_update(request: Request):
+    """Met à jour signature HTML, logo (base64) ou état d'un compte."""
+    if not await _check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
     data = await request.json()
-    if secrets.compare_digest(str(data.get("password", "")), ADMIN_PASSWORD):
-        resp = JSONResponse({"ok": True})
-        resp.set_cookie("admin_token", _admin_token(), httponly=True, samesite="lax")
-        return resp
-    return JSONResponse({"ok": False, "detail": "Mot de passe incorrect."}, status_code=401)
-
-async def api_accounts_list(request: Request):
-    if not _admin_ok(request):
-        return JSONResponse({"detail": "Non autorisé"}, status_code=401)
+    sets, params = [], []
+    for field in ("signature_html", "logo_base64", "logo_mime", "enabled", "tz_offset", "caldav_calendar"):
+        if field in data:
+            sets.append(f"{field} = ?")
+            params.append(data[field])
+    if not sets:
+        return JSONResponse({"error": "rien à mettre à jour"}, status_code=400)
+    params.append(int(request.path_params["id"]))
     with db() as conn:
-        rows = conn.execute("SELECT * FROM accounts ORDER BY id").fetchall()
-    out = [{k: row[k] for k in row.keys() if k != "mail_password"} for row in rows]
-    return JSONResponse(out)
-
-async def api_account_create(request: Request):
-    if not _admin_ok(request):
-        return JSONResponse({"detail": "Non autorisé"}, status_code=401)
-    data = await request.json()
-    cols = [f for f in ACCOUNT_FIELDS if f in data]
-    if "label" not in cols or "mail_host" not in cols or "mail_user" not in cols:
-        return JSONResponse({"detail": "label, mail_host et mail_user sont obligatoires."}, status_code=400)
-    values = [data.get(f, 1 if f == "enabled" else "") for f in cols]
-    with db() as conn:
-        try:
-            cur = conn.execute(
-                f"INSERT INTO accounts ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", values)
-        except sqlite3.IntegrityError:
-            return JSONResponse({"detail": "Ce label existe déjà."}, status_code=409)
-        row = conn.execute("SELECT * FROM accounts WHERE id = ?", (cur.lastrowid,)).fetchone()
-    return JSONResponse({k: row[k] for k in row.keys() if k != "mail_password"})
-
-async def api_account_update(request: Request):
-    if not _admin_ok(request):
-        return JSONResponse({"detail": "Non autorisé"}, status_code=401)
-    account_id = int(request.path_params["account_id"])
-    data = await request.json()
-    cols = [f for f in ACCOUNT_FIELDS if f in data]
-    if not cols:
-        return JSONResponse({"detail": "Aucun champ à mettre à jour."}, status_code=400)
-    with db() as conn:
-        cur = conn.execute(
-            f"UPDATE accounts SET {','.join(f + '=?' for f in cols)} WHERE id = ?",
-            [data[f] for f in cols] + [account_id])
-        if not cur.rowcount:
-            return JSONResponse({"detail": "Compte introuvable."}, status_code=404)
-        row = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
-    return JSONResponse({k: row[k] for k in row.keys() if k != "mail_password"})
-
-async def api_account_delete(request: Request):
-    if not _admin_ok(request):
-        return JSONResponse({"detail": "Non autorisé"}, status_code=401)
-    account_id = int(request.path_params["account_id"])
-    with db() as conn:
-        cur = conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
-    if not cur.rowcount:
-        return JSONResponse({"detail": "Compte introuvable."}, status_code=404)
+        conn.execute(f"UPDATE accounts SET {', '.join(sets)} WHERE id = ?", params)
     return JSONResponse({"ok": True})
 
-async def api_pending(request: Request):
-    if not _admin_ok(request):
-        return JSONResponse({"detail": "Non autorisé"}, status_code=401)
-    return JSONResponse(_pending_list())
+async def account_delete(request: Request):
+    if not await _check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    with db() as conn:
+        conn.execute("DELETE FROM accounts WHERE id = ?", (int(request.path_params["id"]),))
+    return JSONResponse({"ok": True})
 
-async def api_pending_confirm(request: Request):
-    if not _admin_ok(request):
-        return JSONResponse({"detail": "Non autorisé"}, status_code=401)
-    return JSONResponse(json.loads(_do_confirm(request.path_params["code"])))
+async def account_test(request: Request):
+    if not await _check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    with db() as conn:
+        row = conn.execute("SELECT * FROM accounts WHERE id = ?", (int(request.path_params["id"]),)).fetchone()
+    if not row:
+        return JSONResponse({"error": "introuvable"}, status_code=404)
+    result = {"imap": "non testé", "smtp": "non testé", "caldav": "non testé"}
+    try:
+        with _imap(row) as c:
+            c.select("INBOX", readonly=True)
+        result["imap"] = "OK"
+    except Exception as e:
+        result["imap"] = f"ERREUR : {e}"
+    try:
+        with _smtp(row):
+            pass
+        result["smtp"] = "OK"
+    except Exception as e:
+        result["smtp"] = f"ERREUR : {e}"
+    if row["caldav_url"]:
+        try:
+            cals = _calendar(row)
+            result["caldav"] = f"OK ({str(cals.url).rstrip('/').split('/')[-1] or 'calendrier'})"
+        except Exception as e:
+            result["caldav"] = f"ERREUR : {e}"
+    return JSONResponse(result)
 
-async def api_pending_cancel(request: Request):
-    if not _admin_ok(request):
-        return JSONResponse({"detail": "Non autorisé"}, status_code=401)
-    return JSONResponse(json.loads(_do_cancel(request.path_params["code"])))
+async def pending_api(request: Request):
+    """Envois préparés en attente de confirmation (visibles et annulables depuis la page)."""
+    if not await _check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT p.code, a.label, p.to_addr, p.cc, p.subject, p.body, p.created_at, p.expires_at "
+            "FROM pending_sends p JOIN accounts a ON a.id = p.account_id ORDER BY p.created_at DESC"
+        ).fetchall()
+    return JSONResponse([dict(r) for r in rows])
 
-api_routes = [
-    Route("/login", api_login, methods=["POST"]),
-    Route("/accounts", api_accounts_list, methods=["GET"]),
-    Route("/accounts", api_account_create, methods=["POST"]),
-    Route("/accounts/{account_id}", api_account_update, methods=["PUT"]),
-    Route("/accounts/{account_id}", api_account_delete, methods=["DELETE"]),
-    Route("/pending", api_pending, methods=["GET"]),
-    Route("/pending/{code}/confirm", api_pending_confirm, methods=["POST"]),
-    Route("/pending/{code}/cancel", api_pending_cancel, methods=["POST"]),
-]
+async def pending_cancel(request: Request):
+    if not await _check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    code = request.path_params["code"]
+    with db() as conn:
+        cur = conn.execute("DELETE FROM pending_sends WHERE code = ?", (code,))
+    return JSONResponse({"ok": bool(cur.rowcount)})
 
-# ------------------------------------------------------------------ page /admin
+# ------------------------------------------------------------- page d'administration
 
-ADMIN_PAGE = """<!DOCTYPE html>
-<html lang="fr">
-<head>
-<meta charset="utf-8">
-<title>MCP Avenir — Administration</title>
+ADMIN_HTML = """<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Assistant IA - Comptes &amp; envois</title>
 <style>
- body{font-family:Arial,sans-serif;max-width:960px;margin:24px auto;padding:0 12px;color:#1b2330}
- h1{font-size:22px} h2{font-size:17px;margin-top:28px}
- table{border-collapse:collapse;width:100%;font-size:13px}
- th,td{border:1px solid #d5dbe3;padding:6px 8px;text-align:left;vertical-align:top}
- th{background:#f2f5f9}
- input,textarea,select{font-size:13px;padding:5px 6px;margin:2px 0;width:100%;box-sizing:border-box}
- button{padding:6px 12px;font-size:13px;cursor:pointer}
- .ligne{display:flex;gap:8px}.ligne>*{flex:1}
- #login{max-width:340px;margin-top:60px}
- .ok{color:#0a7d32}.err{color:#b3261e}
- code{background:#f2f5f9;padding:1px 5px}
-</style>
-</head>
-<body>
-<div id="login">
-  <h1>MCP Avenir — Admin</h1>
-  <p>Mot de passe administrateur :</p>
-  <input type="password" id="pwd"><br>
-  <button onclick="login()">Se connecter</button>
-  <p id="login-msg" class="err"></p>
+ :root{--bg:#f4f6fb;--card:#fff;--acc:#d9463c;--ok:#177245;--err:#b3261e;--txt:#1b2330}
+ *{box-sizing:border-box} body{font-family:system-ui,sans-serif;background:var(--bg);color:var(--txt);margin:0;padding:24px}
+ h1{font-size:1.3rem} h1 span{color:var(--acc)} h2{font-size:1.05rem;margin-top:26px}
+ .card{background:var(--card);border-radius:14px;padding:20px;max-width:800px;margin:0 auto 20px;box-shadow:0 2px 10px rgba(0,0,0,.06)}
+ label{display:block;font-size:.85rem;margin:10px 0 4px;font-weight:600}
+ input,textarea{width:100%;padding:10px;border:1px solid #ccd;border-radius:8px;font-size:1rem}
+ textarea{min-height:110px;font-family:monospace;font-size:.85rem}
+ .row{display:flex;gap:12px;flex-wrap:wrap}.row>div{flex:1;min-width:160px}
+ button{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:10px 18px;font-size:1rem;cursor:pointer;margin-top:14px}
+ button.sec{background:#e7eaf2;color:var(--txt)} button.warn{background:#b3261e;color:#fff}
+ .acc{border:1px solid #e2e6f0;border-radius:10px;padding:14px;margin:8px 0}
+ .acc .head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+ .collapsible{display:none;margin-top:12px}
+ .acc.open .collapsible{display:block}
+ .status{font-size:.85rem;margin-top:6px;white-space:pre-wrap}
+ .ok{color:var(--ok)} .err{color:var(--err)} .hint{font-size:.8rem;color:#667}
+ .pend{border:1px solid #f0d7a1;background:#fdf8ec;border-radius:10px;padding:12px;margin:8px 0}
+ .pend pre{background:#fff;border:1px solid #eee;border-radius:8px;padding:10px;white-space:pre-wrap;font-size:.8rem;max-height:200px;overflow:auto}
+ #login{max-width:380px;text-align:center}
+</style></head><body>
+<div id="login" class="card">
+  <h1>Assistant IA <span>Avenir Service</span> - Administration</h1>
+  <label>Mot de passe administrateur</label>
+  <input type="password" id="pw" placeholder="Mot de passe">
+  <button onclick="login()">Ouvrir</button>
+  <p class="hint">Gestion des comptes e-mail, signatures et envois en attente de l'assistant IA.</p>
 </div>
 <div id="app" style="display:none">
-  <h1>MCP Avenir — Administration</h1>
-  <h2>Comptes mail / agenda</h2>
-  <table id="comptes"><thead><tr>
-    <th>Label</th><th>Serveur mail</th><th>Utilisateur</th><th>CalDAV</th><th>Calendrier</th><th>TZ</th><th>Actif</th><th></th>
-  </tr></thead><tbody></tbody></table>
-  <h2>Nouveau compte</h2>
-  <div class="ligne"><input id="f-label" placeholder="label (ex. avenir)"><input id="f-mail_host" placeholder="mail.host o2switch"></div>
-  <div class="ligne"><input id="f-mail_user" placeholder="adresse e-mail"><input id="f-mail_password" type="password" placeholder="mot de passe mail"></div>
-  <div class="ligne"><input id="f-caldav_url" placeholder="https://serveur.o2switch.net:2080"><input id="f-caldav_user" placeholder="user CalDAV"><input id="f-caldav_password" type="password" placeholder="mot de passe CalDAV"></div>
-  <div class="ligne"><input id="f-caldav_calendar" placeholder="nom du calendrier" value="calendar"><input id="f-tz_offset" value="-04:00" style="max-width:90px"></div>
-  <textarea id="f-signature_html" rows="4" placeholder="Signature HTML (logo géré automatiquement en cid:mcp-logo)"></textarea>
-  <div class="ligne"><input id="f-logo_file" type="file" accept="image/*" style="flex:2"><button onclick="creerCompte()">Ajouter le compte</button></div>
-  <p id="compte-msg"></p>
-  <h2>Envois en attente de confirmation</h2>
-  <table id="pending"><thead><tr><th>Code</th><th>Type</th><th>À</th><th>Objet</th><th>Expire le</th><th></th></tr></thead><tbody></tbody></table>
-  <p><button onclick="rafraichir()">Rafraîchir</button></p>
+<div class="card">
+  <h1>Envois en attente de confirmation</h1>
+  <div id="pending"></div>
+</div>
+<div class="card">
+  <h1>Comptes e-mail &amp; agendas</h1>
+  <div id="list"></div>
+  <h2>Ajouter un compte</h2>
+  <div class="row"><div><label>Nom du compte</label><input id="f_label" placeholder="ex: Pro, Assistante"></div>
+  <div><label>Fuseau</label><input id="f_tz" value="+01:00"></div></div>
+  <div class="row"><div><label>Serveur mail (IMAP/SMTP)</label><input id="f_host" placeholder="mail.avenir-service.fr"></div>
+  <div><label>Adresse e-mail</label><input id="f_user" placeholder="contact@avenir-service.fr"></div></div>
+  <label>Mot de passe e-mail</label><input id="f_pass" type="password">
+  <div class="row"><div><label>URL CalDAV (facultatif)</label><input id="f_curl" placeholder="https://serveur.o2switch.net:2080"></div>
+  <div><label>Calendrier</label><input id="f_cal" placeholder="calendar"></div></div>
+  <button onclick="addAccount()">Ajouter</button>
+  <p class="hint">IMAP/SMTP : onglet « Configurer un client de messagerie » du webmail o2switch. CalDAV : cPanel, « Configurer les calendriers et les contacts ».</p>
+</div>
 </div>
 <script>
-let logoB64 = "", logoMime = "";
-document.getElementById('f-logo_file').addEventListener('change', e => {
-  const f = e.target.files[0]; if (!f) return;
-  logoMime = f.type; const r = new FileReader();
-  r.onload = () => { logoB64 = r.result.split(',')[1]; };
-  r.readAsDataURL(f);
-});
-async function api(path, opts = {}) {
-  const r = await fetch('/api' + path, opts);
-  if (r.status === 401 && path !== '/login') { document.getElementById('login').style.display='block'; document.getElementById('app').style.display='none'; throw new Error('401'); }
-  return r;
+let PW='';
+const api=(p,opt={})=>fetch(p,{...opt,headers:{'X-Admin-Password':PW,'Content-Type':'application/json',...(opt.headers||{})}}).then(async r=>{if(r.status===401){alert('Mot de passe incorrect');throw 0}return r.json()});
+async function login(){PW=document.getElementById('pw').value;try{await refresh();document.getElementById('login').style.display='none';document.getElementById('app').style.display='block'}catch(e){}}
+async function refresh(){
+  const pend=await api('/api/pending');const pe=document.getElementById('pending');
+  pe.innerHTML=pend.length?'':'<p class="hint">Aucun envoi en attente.</p>';
+  for(const p of pend){const d=document.createElement('div');d.className='pend';
+    d.innerHTML=`<div><b>${p.code}</b> - ${p.label} vers <b>${p.to_addr}</b><br><i>${p.subject}</i><pre>${p.body.replace(/</g,'&lt;')}</pre></div><button class="warn" onclick="cancelPend('${p.code}')">Annuler cet envoi</button>`;
+    pe.appendChild(d)}
+  const accs=await api('/api/accounts');const el=document.getElementById('list');
+  el.innerHTML=accs.length?'':'<p>Aucun compte pour le moment.</p>';
+  for(const a of accs){const d=document.createElement('div');d.className='acc';d.id='acc'+a.id;
+    d.innerHTML=`
+    <div class="head"><div><b>${a.label}</b> - ${a.mail_user}${a.enabled?'':' (désactivé)'}<div class="status" id="st${a.id}"></div></div>
+    <div><button class="sec" onclick="test(${a.id})">Tester</button> <button class="sec" onclick="toggle(${a.id})">Signature / logo</button> <button class="sec" onclick="del(${a.id})">Supprimer</button></div></div>
+    <div class="collapsible">
+      <label>Signature HTML (logo, coordonnées - ajoutée à chaque e-mail envoyé)</label>
+      <textarea id="sig${a.id}" placeholder="&lt;p&gt;Fabienne XXX&lt;br&gt;Avenir Service - 06 XX XX XX XX&lt;br&gt;avenir-service.fr&lt;/p&gt;">${(a.signature_html||'').replace(/</g,'&lt;')}</textarea>
+      <label>Logo de la signature (image ${a.has_logo?'déjà enregistrée':''})</label>
+      <input type="file" accept="image/png,image/jpeg" onchange="logo(${a.id},this)">
+      <button onclick="saveSig(${a.id})">Enregistrer la signature</button>
+    </div>`;
+    el.appendChild(d)}
 }
-async function login() {
-  const r = await fetch('/api/login', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({password: document.getElementById('pwd').value})});
-  if (r.ok) { document.getElementById('login').style.display='none'; document.getElementById('app').style.display='block'; rafraichir(); }
-  else document.getElementById('login-msg').textContent = 'Mot de passe incorrect.';
-}
-async function rafraichir() {
-  const comptes = await (await api('/accounts')).json();
-  const tb = document.querySelector('#comptes tbody'); tb.innerHTML = '';
-  for (const c of comptes) {
-    const tr = document.createElement('tr');
-    tr.innerHTML = `<td>${c.label}</td><td>${c.mail_host}</td><td>${c.mail_user}</td><td>${c.caldav_url}</td><td>${c.caldav_calendar}</td><td>${c.tz_offset}</td><td>${c.enabled ? 'oui' : 'non'}</td>`;
-    const td = document.createElement('td');
-    const del = document.createElement('button'); del.textContent = 'Supprimer';
-    del.onclick = async () => { await api('/accounts/' + c.id, {method:'DELETE'}); rafraichir(); };
-    const off = document.createElement('button'); off.textContent = c.enabled ? 'Désactiver' : 'Activer';
-    off.onclick = async () => { await api('/accounts/' + c.id, {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({enabled: c.enabled ? 0 : 1})}); rafraichir(); };
-    td.append(off, ' ', del); tr.append(td); tb.append(tr);
-  }
-  const pend = await (await api('/pending')).json();
-  const pb = document.querySelector('#pending tbody'); pb.innerHTML = '';
-  for (const p of pend) {
-    const tr = document.createElement('tr');
-    tr.innerHTML = `<td><code>${p.code}</code></td><td>${p.type}</td><td>${p.a}</td><td></td><td>${p.expire_le}</td>`;
-    tr.children[3].textContent = p.objet;
-    const td = document.createElement('td');
-    const ok = document.createElement('button'); ok.textContent = 'Confirmer envoi';
-    ok.onclick = async () => { await api(`/pending/${p.code}/confirm`, {method:'POST'}); rafraichir(); };
-    const ko = document.createElement('button'); ko.textContent = 'Annuler';
-    ko.onclick = async () => { await api(`/pending/${p.code}/cancel`, {method:'POST'}); rafraichir(); };
-    td.append(ok, ' ', ko); tr.append(td); pb.append(tr);
-  }
-}
-async function creerCompte() {
-  const body = {
-    label: document.getElementById('f-label').value,
-    mail_host: document.getElementById('f-mail_host').value,
-    mail_user: document.getElementById('f-mail_user').value,
-    mail_password: document.getElementById('f-mail_password').value,
-    caldav_url: document.getElementById('f-caldav_url').value,
-    caldav_user: document.getElementById('f-caldav_user').value,
-    caldav_password: document.getElementById('f-caldav_password').value,
-    caldav_calendar: document.getElementById('f-caldav_calendar').value,
-    tz_offset: document.getElementById('f-tz_offset').value,
-    signature_html: document.getElementById('f-signature_html').value,
-    logo_base64: logoB64, logo_mime: logoMime, enabled: 1
-  };
-  const r = await api('/accounts', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
-  const msg = document.getElementById('compte-msg');
-  if (r.ok) { msg.className = 'ok'; msg.textContent = 'Compte ajouté.'; rafraichir(); }
-  else { msg.className = 'err'; msg.textContent = 'Erreur : ' + JSON.stringify(await r.json()); }
-}
-</script>
-</body>
-</html>
-"""
+async function test(id){const st=document.getElementById('st'+id);st.textContent='Test en cours...';st.className='status';const r=await api('/api/accounts/'+id+'/test',{method:'POST'});st.textContent='IMAP : '+r.imap+'\nSMTP : '+r.smtp+'\nCalDAV : '+r.caldav;st.className='status '+(r.imap==='OK'?'ok':'err')}
+async function del(id){if(!confirm('Supprimer ce compte ?'))return;await api('/api/accounts/'+id,{method:'DELETE'});refresh()}
+async function cancelPend(code){if(!confirm('Annuler cet envoi en attente ?'))return;await api('/api/pending/'+code+'/cancel',{method:'POST'});refresh()}
+function toggle(id){document.getElementById('acc'+id).classList.toggle('open')}
+async function saveSig(id){const sig=document.getElementById('sig'+id).value;const r=await api('/api/accounts/'+id,{method:'PUT',body:JSON.stringify({signature_html:sig})});if(r.error)alert(r.error);else{alert('Signature enregistrée');refresh()}}
+async function logo(id,input){const f=input.files[0];if(!f)return;const b64=await new Promise(res=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.readAsDataURL(f)});
+  const r=await api('/api/accounts/'+id,{method:'PUT',body:JSON.stringify({logo_base64:b64,logo_mime:f.type})});if(r.error)alert(r.error);else alert('Logo enregistré')}
+async function addAccount(){const v=id=>document.getElementById(id).value;const body={label:v('f_label'),mail_host:v('f_host'),mail_user:v('f_user'),mail_password:v('f_pass'),caldav_url:v('f_curl'),caldav_calendar:v('f_cal')||'calendar',tz_offset:v('f_tz')||'+01:00'};const r=await api('/api/accounts',{method:'POST',body:JSON.stringify(body)});if(r.error){alert(r.error);return}refresh()}
+setInterval(refresh,30000);
+</script></body></html>"""
 
 async def admin_page(request: Request):
-    if not _admin_ok(request):
-        return HTMLResponse(ADMIN_PAGE)  # la page contient le formulaire de login
-    return HTMLResponse(ADMIN_PAGE)
+    return HTMLResponse(ADMIN_HTML)
 
-# ------------------------------------------------------------------ montage ASGI
+# ------------------------------------------------------------------------ assemblage
 
-async def mcp_asgi(scope, receive, send):
-    """Garde-fou : /mcp exige l'en-tête Authorization: Bearer MCP_TOKEN."""
-    if scope["type"] == "http" and scope.get("path", "").startswith("/mcp"):
-        headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
-        if headers.get("authorization", "") != f"Bearer {MCP_TOKEN}":
-            response = JSONResponse({"jsonrpc": "2.0", "error": {"code": -32001, "message": "Non autorisé : Bearer MCP_TOKEN requis."}}, status_code=401)
-            await response(scope, receive, send)
-            return
-    await _MCP_APP(scope, receive, send)
+init_db()
 
-_MCP_APP = None  # initialisé dans build_app() (crée aussi le session_manager)
+mcp_app = mcp.streamable_http_app()
 
-def build_app() -> Starlette:
-    from contextlib import asynccontextmanager
-    global _MCP_APP
-    _MCP_APP = mcp.streamable_http_app()
+from starlette.middleware.base import BaseHTTPMiddleware
 
-    @asynccontextmanager
-    async def _lifespan(app):
-        # démarre le gestionnaire de sessions streamable HTTP du MCP
-        async with mcp.session_manager.run():
-            yield
+class AuthMiddleware(BaseHTTPMiddleware):
+    """Bearer token obligatoire pour /mcp, mot de passe admin pour /api."""
+    async def dispatch(self, request, call_next):
+        path = request.url.path
+        if path.startswith("/mcp"):
+            if request.headers.get("Authorization") != f"Bearer {MCP_TOKEN}":
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+        elif path.startswith("/api") and request.headers.get("X-Admin-Password") != ADMIN_PASSWORD:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return await call_next(request)
 
-    api_app = Starlette(routes=api_routes)
-    return Starlette(routes=[
-        Route("/admin", admin_page, methods=["GET"]),
-        Mount("/api", app=api_app),
-        Mount("/", app=mcp_asgi),
-    ], lifespan=_lifespan)
+from contextlib import asynccontextmanager
 
-def main():
-    init_db()
-    import uvicorn
-    port = int(os.environ.get("MCP_PORT", "8080"))
-    uvicorn.run(build_app(), host="0.0.0.0", port=port)
+@asynccontextmanager
+async def lifespan(app):
+    # démarre le gestionnaire de sessions streamable HTTP du MCP (l'app montée
+    # à la racine n'hérite pas du lifespan de l'application parente)
+    async with mcp.session_manager.run():
+        yield
+
+app = Starlette(routes=[
+    Route("/admin", admin_page),
+    Route("/api/accounts", accounts_api, methods=["GET"]),
+    Route("/api/accounts", account_create, methods=["POST"]),
+    Route("/api/accounts/{id}", account_delete, methods=["DELETE"]),
+    Route("/api/accounts/{id}", account_update, methods=["PUT"]),
+    Route("/api/accounts/{id}/test", account_test, methods=["POST"]),
+    Route("/api/pending", pending_api, methods=["GET"]),
+    Route("/api/pending/{code}/cancel", pending_cancel, methods=["POST"]),
+    Mount("/", app=mcp_app),
+], lifespan=lifespan)
+app.add_middleware(AuthMiddleware)
 
 if __name__ == "__main__":
-    main()
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("MCP_PORT", "8080")))

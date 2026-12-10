@@ -7,15 +7,15 @@ Serveur **MCP** (Model Context Protocol) pour les messageries **o2switch** (IMAP
 | Route    | Rôle                                                        | Authentification                  |
 |----------|-------------------------------------------------------------|-----------------------------------|
 | `/mcp`   | Serveur MCP (streamable HTTP)                               | `Authorization: Bearer MCP_TOKEN` |
-| `/admin` | Page web de gestion (comptes, envois en attente)            | `ADMIN_PASSWORD` (cookie)         |
-| `/api/*` | API JSON utilisée par la page d'admin                       | `ADMIN_PASSWORD`                  |
+| `/admin` | Page web de gestion (comptes, signatures, envois en attente) | `ADMIN_PASSWORD` (champ de login)  |
+| `/api/*` | API JSON utilisée par la page d'admin                       | en-tête `X-Admin-Password`        |
 
 ## Outils MCP exposés
 
-- **Lecture** : `list_emails`, `search_emails`, `read_email`, `read_attachment` (PDF, DOCX, XLSX, CSV, texte ; OCR Mistral pour PDF scannés/images si `MISTRAL_API_KEY`)
+- **Lecture** : `list_emails`, `search_emails`, `read_email`, `read_attachment` (PDF, DOCX, XLSX, CSV, texte ; OCR Mistral pour PDF scannés/images si `MISTRAL_API_KEY`), `mark_email`, `list_accounts`
 - **Envoi avec confirmation** : `prepare_send` / `prepare_reply` → aperçu + code `CONF-XXXX` + copie dans Brouillons ; `confirm_send(code)` envoie réellement (avec signature et logo) ; `cancel_send(code)` annule ; `list_pending` suit les envois en attente (expiration **48 h**, purge automatique)
-- **Agenda CalDAV** : `list_events`, `create_event`
-- **Diagnostic** : `account_test` (IMAP 993, SMTP 465, dossiers Brouillons/Sent réels, calendriers CalDAV)
+- **Agenda CalDAV** : `list_events`, `create_event`, `delete_event`, `find_free_slots`
+- **Diagnostic** : `POST /api/accounts/{id}/test` (IMAP 993, SMTP 465, CalDAV) depuis la page d'admin
 
 ## Installation locale
 
@@ -72,6 +72,6 @@ Sur Synology : Container Manager → Projet → créer depuis ce `docker-compose
 ## Dépannage
 
 - `401` sur `/mcp` : vérifier `MCP_TOKEN` (Bearer exact).
-- `401` sur `/api/*` : se connecter via `/admin` (cookie) ou header `Authorization: Bearer ADMIN_PASSWORD`.
+- `401` sur `/api/*` : la page `/admin` envoie l'en-tête `X-Admin-Password` ; en direct, passer ce même en-tête avec `ADMIN_PASSWORD`.
 - Variables manquantes au démarrage : `MCP_TOKEN` et `ADMIN_PASSWORD` sont **requis** (erreur `KeyError` explicite).
 - Aucun secret dans le repo : `git log -p` vérifié, seul `.env.example` est commité.

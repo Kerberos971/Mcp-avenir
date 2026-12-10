@@ -1,6 +1,5 @@
 """Tests de construction MIME : multipart/alternative > texte + related > HTML + logo CID."""
 import base64
-from email import policy
 
 
 def _structure(msg):
@@ -48,7 +47,6 @@ def test_compose_structure_mime_logo_cid(account_avec_logo):
     html = related.get_body(("html",)).get_content()
     assert 'src="cid:mcp-logo"' in html
     image = next(p for p in related.walk() if p.get_content_type() == "image/png")
-    assert image is not None
     assert image["Content-ID"].strip("<>") == "mcp-logo"
     assert image.get_payload(decode=True) == base64.b64decode(account_avec_logo["logo_base64"])
 
@@ -80,11 +78,11 @@ def test_signature_parts_logo_deja_present(account_avec_logo):
     assert sig_html.count("cid:mcp-logo") == 1  # pas de doublon
 
 
-def test_truncate(account):
+def test_truncate():
     import server
-    court = "abc"
-    assert server._truncate(court, "f.txt", 10) == court
-    long = "x" * 100
-    out = server._truncate(long, "f.txt", 10)
-    assert out.startswith("x" * 10)
-    assert "100" in out and "f.txt" in out  # mention de troncature
+    court = server._truncate("abc", "f.txt", 10)
+    assert court == "[f.txt]\nabc"
+    long = server._truncate("x" * 100, "f.txt", 10)
+    assert "100 caractères au total" in long
+    assert long.startswith("[f.txt - extrait, 100 caractères au total]\n" + "x" * 10 + "\n")
+    assert long.endswith("[...tronqué]")
