@@ -69,6 +69,10 @@ Sur Synology : Container Manager → Projet → créer depuis ce `docker-compose
 - **CalDAV** : URL de la forme `https://<serveur>.o2switch.net:2080`, calendrier par défaut à ajuster (`caldav_calendar`) — `account_test` liste les calendriers disponibles.
 - **Grosses pièces jointes** : timeout `imap.uid("fetch")` à surveiller sur les PDF/XLSX volumineux.
 
+## Sécurité
+
+Voir [SECURITY.md](SECURITY.md) : comparatif des versions de dépendances et failles connues (OSV), points de vigilance (Bearer `MCP_TOKEN`, pièces jointes non fiables, volume `/data`, tunnel Cloudflare).
+
 ## Dépannage
 
 - `401` sur `/mcp` : vérifier `MCP_TOKEN` (Bearer exact).
