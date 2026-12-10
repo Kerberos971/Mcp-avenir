@@ -1,2 +1,77 @@
 # Mcp-avenir
-Mcp-avenir
+
+Serveur **MCP** (Model Context Protocol) pour les messageries **o2switch** (IMAP/SMTP) et les agendas **CalDAV**, multi-comptes, avec page d'administration web intégrée et **validation humaine obligatoire avant tout envoi d'e-mail**.
+
+## Routes
+
+| Route    | Rôle                                                        | Authentification                  |
+|----------|-------------------------------------------------------------|-----------------------------------|
+| `/mcp`   | Serveur MCP (streamable HTTP)                               | `Authorization: Bearer MCP_TOKEN` |
+| `/admin` | Page web de gestion (comptes, envois en attente)            | `ADMIN_PASSWORD` (cookie)         |
+| `/api/*` | API JSON utilisée par la page d'admin                       | `ADMIN_PASSWORD`                  |
+
+## Outils MCP exposés
+
+- **Lecture** : `list_emails`, `search_emails`, `read_email`, `read_attachment` (PDF, DOCX, XLSX, CSV, texte ; OCR Mistral pour PDF scannés/images si `MISTRAL_API_KEY`)
+- **Envoi avec confirmation** : `prepare_send` / `prepare_reply` → aperçu + code `CONF-XXXX` + copie dans Brouillons ; `confirm_send(code)` envoie réellement (avec signature et logo) ; `cancel_send(code)` annule ; `list_pending` suit les envois en attente (expiration **48 h**, purge automatique)
+- **Agenda CalDAV** : `list_events`, `create_event`
+- **Diagnostic** : `account_test` (IMAP 993, SMTP 465, dossiers Brouillons/Sent réels, calendriers CalDAV)
+
+## Installation locale
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt          # runtime
+pip install -r requirements-dev.txt      # tests uniquement
+cp .env.example .env                     # puis éditer .env (aucun secret commité)
+python server.py                         # écoute sur MCP_PORT (8080 par défaut)
+```
+
+Variables d'environnement (voir `.env.example`) : `MCP_TOKEN`, `ADMIN_PASSWORD`, `DATA_DIR`, `MCP_PORT`, `MISTRAL_API_KEY` (facultatif), `CLOUDFLARE_TUNNEL_TOKEN` (compose uniquement).
+
+## Tests
+
+```bash
+python -m pytest tests/ -q
+```
+
+Tests unitaires **sans réseau** (IMAP/SMTP/CalDAV mockés) : construction MIME (`multipart/alternative` > `text/plain` + `multipart/related` > `text/html` + `image/png` avec `Content-ID: mcp-logo`), signature texte+HTML, flux `prepare → confirm / cancel / expiration 48 h`, `_parse_date`, `_find_folder`, extraction de pièces jointes, API admin (auth, CRUD comptes, `/api/pending`).
+
+## Déploiement Docker (Synology)
+
+```bash
+cp .env.example .env   # renseigner MCP_TOKEN, ADMIN_PASSWORD, CLOUDFLARE_TUNNEL_TOKEN...
+docker compose up -d --build
+```
+
+- Service `mcp` : image buildée depuis le `Dockerfile`, port 8080, volume `mcp-data` sur `/data` (SQLite persistant).
+- Service `cloudflared` : tunnel Cloudflare, **token passé uniquement via la variable d'environnement** `CLOUDFLARE_TUNNEL_TOKEN`.
+
+Sur Synology : Container Manager → Projet → créer depuis ce `docker-compose.yml` (avec le `.env` réel à côté).
+
+### Tunnel Cloudflare
+
+1. Cloudflare Zero Trust → Networks → Tunnels → créer un tunnel, récupérer le **token**.
+2. Renseigner `CLOUDFLARE_TUNNEL_TOKEN` dans `.env`.
+3. Ajouter une route publique : `mcp.avenir-service.fr` → `http://mcp:8080`.
+4. Test public : `POST https://mcp.avenir-service.fr/mcp` avec `Authorization: Bearer $MCP_TOKEN` (JSON-RPC `tools/list`).
+
+## Enregistrement du connecteur dans Le Chat
+
+1. Dans Mistral Le Chat (compte du client et de l'assistante) → Connecteurs → ajouter un connecteur MCP.
+2. URL : `https://mcp.avenir-service.fr/mcp` — Auth : Bearer → `MCP_TOKEN`.
+3. Parcours de bout en bout : lire un e-mail, préparer une réponse (`prepare_reply` → aperçu + code), **confirmation explicite du client**, `confirm_send`, création d'un événement (`create_event`) visible sur l'iPhone (abonnement CalDAV).
+
+## Points de vigilance o2switch
+
+- **Dossier « Sent »** : cPanel ne copie pas toujours les e-mails envoyés en SMTP ; le serveur fait un `imap.append` best-effort — vérifier le nom réel avec `account_test`.
+- **Brouillons** : les brouillons préparés s'accumulent côté cPanel ; les envois en attente sont purgés après 48 h.
+- **CalDAV** : URL de la forme `https://<serveur>.o2switch.net:2080`, calendrier par défaut à ajuster (`caldav_calendar`) — `account_test` liste les calendriers disponibles.
+- **Grosses pièces jointes** : timeout `imap.uid("fetch")` à surveiller sur les PDF/XLSX volumineux.
+
+## Dépannage
+
+- `401` sur `/mcp` : vérifier `MCP_TOKEN` (Bearer exact).
+- `401` sur `/api/*` : se connecter via `/admin` (cookie) ou header `Authorization: Bearer ADMIN_PASSWORD`.
+- Variables manquantes au démarrage : `MCP_TOKEN` et `ADMIN_PASSWORD` sont **requis** (erreur `KeyError` explicite).
+- Aucun secret dans le repo : `git log -p` vérifié, seul `.env.example` est commité.

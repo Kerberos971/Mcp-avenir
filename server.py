@@ -828,17 +828,17 @@ async def api_account_delete(request: Request):
 async def api_pending(request: Request):
     if not _admin_ok(request):
         return JSONResponse({"detail": "Non autorisé"}, status_code=401)
-    return JSONResponse(_pending_list(), ensure_ascii=False)
+    return JSONResponse(_pending_list())
 
 async def api_pending_confirm(request: Request):
     if not _admin_ok(request):
         return JSONResponse({"detail": "Non autorisé"}, status_code=401)
-    return JSONResponse(json.loads(_do_confirm(request.path_params["code"])), ensure_ascii=False)
+    return JSONResponse(json.loads(_do_confirm(request.path_params["code"])))
 
 async def api_pending_cancel(request: Request):
     if not _admin_ok(request):
         return JSONResponse({"detail": "Non autorisé"}, status_code=401)
-    return JSONResponse(json.loads(_do_cancel(request.path_params["code"])), ensure_ascii=False)
+    return JSONResponse(json.loads(_do_cancel(request.path_params["code"])))
 
 api_routes = [
     Route("/login", api_login, methods=["POST"]),
@@ -976,21 +976,33 @@ async def admin_page(request: Request):
 
 async def mcp_asgi(scope, receive, send):
     """Garde-fou : /mcp exige l'en-tête Authorization: Bearer MCP_TOKEN."""
-    if scope["type"] == "http":
+    if scope["type"] == "http" and scope.get("path", "").startswith("/mcp"):
         headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
         if headers.get("authorization", "") != f"Bearer {MCP_TOKEN}":
             response = JSONResponse({"jsonrpc": "2.0", "error": {"code": -32001, "message": "Non autorisé : Bearer MCP_TOKEN requis."}}, status_code=401)
             await response(scope, receive, send)
             return
-    await mcp.streamable_http_app()(scope, receive, send)
+    await _MCP_APP(scope, receive, send)
+
+_MCP_APP = None  # initialisé dans build_app() (crée aussi le session_manager)
 
 def build_app() -> Starlette:
+    from contextlib import asynccontextmanager
+    global _MCP_APP
+    _MCP_APP = mcp.streamable_http_app()
+
+    @asynccontextmanager
+    async def _lifespan(app):
+        # démarre le gestionnaire de sessions streamable HTTP du MCP
+        async with mcp.session_manager.run():
+            yield
+
     api_app = Starlette(routes=api_routes)
     return Starlette(routes=[
         Route("/admin", admin_page, methods=["GET"]),
         Mount("/api", app=api_app),
-        Mount("/mcp", app=mcp_asgi),
-    ])
+        Mount("/", app=mcp_asgi),
+    ], lifespan=_lifespan)
 
 def main():
     init_db()
