@@ -26,6 +26,16 @@ def _self_signed_cert():
     return crt, key
 
 
+def _imap_utf7_decode(name: str) -> str:
+    """Décode un nom de dossier IMAP (UTF-7 modifié) -> Unicode."""
+    import base64
+    if not name.startswith("&"):
+        return name.replace("&-", "&")
+    b64 = name[1:].rstrip("-").replace(",", "/")
+    b64 += "=" * (-len(b64) % 4)
+    return base64.b64decode(b64).decode("utf-16-be")
+
+
 def _canned_message(uid):
     msg = EmailMessage()
     msg["From"] = "client@exemple.fr"
@@ -95,22 +105,23 @@ class IMAPSession(threading.Thread):
                     self.send("* SEARCH " + " ".join(str(u) for u in MESSAGES))
                     self.send(f"{tag} OK SEARCH")
                 elif action == "FETCH":
-                    uid = args.split(" ")[0]
+                    uid = args.split(" ")[0].strip("b'\"")
                     raw = MESSAGES.get(int(uid), b"")
                     self.send(f"* {uid} FETCH (UID {uid} RFC822 {{{len(raw)}}}")
                     self.conn.sendall(raw + b"\r\n")
                     self.send(f"{tag} OK FETCH")
                 elif action == "STORE":
-                    uid = args.split(" ")[0]
+                    uid = args.split(" ")[0].strip("b'\"")
                     self.send(f"* {uid} FETCH (FLAGS (\\Seen))")
                     self.send(f"{tag} OK STORE")
                 else:
                     self.send(f"{tag} OK")
             elif cmd == "APPEND":
                 m = re.search(r"\{(\d+)\}\s*$", rest)
-                folder = rest.split('"')[1] if '"' in rest else "INBOX"
+                folder = _imap_utf7_decode(rest.split()[0].strip('"')) if rest.split() else "INBOX"
                 if m:
                     n = int(m.group(1))
+                    self.send("+ Ready for literal data")  # continuation IMAP
                     raw = self.f.read(n)
                     self.f.read(2)  # CRLF
                     with STATE.lock:
@@ -230,16 +241,21 @@ PROPFIND_CALHOME = """<?xml version="1.0" encoding="utf-8"?>
 </D:multistatus>"""
 
 
+def _xml_escape_ics(ics: str) -> str:
+    from xml.sax.saxutils import escape
+    return escape(ics).replace("\r", "&#13;")
+
+
 def _calendar_query_response():
     with STATE.lock:
         items = "".join(
             f'<D:response><D:href>{href}</D:href><D:propstat><D:prop>'
             f'<D:getetag>"{i}"</D:getetag><D:getcontenttype>text/calendar</D:getcontenttype>'
-            f'<D:calendar-data>{ics}</D:calendar-data>'
+            f'<C:calendar-data>{_xml_escape_ics(ics)}</C:calendar-data>'
             f'</D:prop></D:propstat></D:response>'
             for i, (href, ics) in enumerate(STATE.events.items()))
     return ('<?xml version="1.0" encoding="utf-8"?>'
-            f'<D:multistatus xmlns:D="DAV:">{items}</D:multistatus>')
+            f'<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">{items}</D:multistatus>')
 
 
 class CalDAVHandler(BaseHTTPRequestHandler):

@@ -224,6 +224,14 @@ def _smtp(acc: sqlite3.Row) -> smtplib.SMTP_SSL:
     client.login(acc["mail_user"], acc["mail_password"])
     return client
 
+def _imap_utf7(name: str) -> str:
+    """Encode un nom de dossier IMAP en UTF-7 modifié (RFC 3501) — imaplib n'accepte que l'ASCII."""
+    import base64
+    if name.isascii():
+        return name.replace("&", "&-")
+    b64 = base64.b64encode(name.encode("utf-16-be")).decode().rstrip("=").replace("/", ",")
+    return "&" + b64 + "-"
+
 def _find_folder(imap: imaplib.IMAP4_SSL, patterns: tuple) -> str:
     """Retrouve un dossier système (Brouillons, Sent...) quel que soit son nom exact."""
     typ, data = imap.list()
@@ -349,7 +357,7 @@ def _save_draft_copy(acc: sqlite3.Row, msg: EmailMessage):
         imap = _imap(acc)
         try:
             folder = _find_folder(imap, ("draft", "brouillon")) or "Drafts"
-            imap.append(folder, "", imaplib.Time2Internaldate(time.time()), msg.as_bytes())
+            imap.append(_imap_utf7(folder), "", imaplib.Time2Internaldate(time.time()), msg.as_bytes())
         finally:
             imap.logout()
     except Exception:
@@ -361,7 +369,7 @@ def _save_sent_copy(acc: sqlite3.Row, msg: EmailMessage):
         imap = _imap(acc)
         try:
             folder = _find_folder(imap, ("sent", "envoy")) or "Sent"
-            imap.append(folder, r"\Seen", imaplib.Time2Internaldate(time.time()), msg.as_bytes())
+            imap.append(_imap_utf7(folder), r"\Seen", imaplib.Time2Internaldate(time.time()), msg.as_bytes())
         finally:
             imap.logout()
     except Exception:
@@ -386,12 +394,13 @@ def list_emails(account: str = "", folder: str = "INBOX", filter: str = "unread"
             raise ValueError("filter doit valoir unread, all, today ou from:adresse")
     imap = _imap(acc)
     try:
-        imap.select(folder, readonly=True)
+        imap.select(_imap_utf7(folder), readonly=True)
         typ, data = imap.uid("search", None, criteria)
         uids = (data[0].split() if data and data[0] else [])[-limit:]
         results = []
         for uid in reversed(uids):
-            typ, fdata = imap.uid("fetch", str(uid), "(RFC822)")
+            uid = uid.decode() if isinstance(uid, bytes) else str(uid)  # data[0].split() -> bytes
+            typ, fdata = imap.uid("fetch", uid, "(RFC822)")
             if typ == "OK" and fdata and fdata[0]:
                 msg = email.message_from_bytes(fdata[0][1], policy=policy.default)
                 results.append(_summary(msg, int(uid)))
@@ -405,13 +414,14 @@ def search_emails(query: str, account: str = "", folder: str = "INBOX", limit: i
     acc = get_account(account or None, current_user())
     imap = _imap(acc)
     try:
-        imap.select(folder, readonly=True)
+        imap.select(_imap_utf7(folder), readonly=True)
         typ, data = imap.uid("search", None, "ALL")
         uids = (data[0].split() if data and data[0] else [])[-200:]
         q = query.lower()
         results = []
         for uid in reversed(uids):
-            typ, fdata = imap.uid("fetch", str(uid), "(RFC822)")
+            uid = uid.decode() if isinstance(uid, bytes) else str(uid)  # data[0].split() -> bytes
+            typ, fdata = imap.uid("fetch", uid, "(RFC822)")
             if typ != "OK" or not fdata or not fdata[0]:
                 continue
             msg = email.message_from_bytes(fdata[0][1], policy=policy.default)
@@ -429,7 +439,7 @@ def read_email(uid: int, account: str = "", folder: str = "INBOX", mark_seen: bo
     acc = get_account(account or None, current_user())
     imap = _imap(acc)
     try:
-        imap.select(folder, readonly=not mark_seen)
+        imap.select(_imap_utf7(folder), readonly=not mark_seen)
         if mark_seen:
             imap.uid("store", str(uid), "+FLAGS", "(\\Seen)")
         typ, data = imap.uid("fetch", str(uid), "(RFC822)")
@@ -455,7 +465,7 @@ def read_attachment(uid: int, attachment: str, account: str = "", folder: str = 
     acc = get_account(account or None, current_user())
     imap = _imap(acc)
     try:
-        imap.select(folder, readonly=True)
+        imap.select(_imap_utf7(folder), readonly=True)
         typ, data = imap.uid("fetch", str(uid), "(RFC822)")
         if typ != "OK" or not data or not data[0]:
             return "E-mail introuvable."
@@ -560,7 +570,7 @@ def mark_email(uid: int, seen: bool = True, account: str = "", folder: str = "IN
     acc = get_account(account or None, current_user())
     imap = _imap(acc)
     try:
-        imap.select(folder)
+        imap.select(_imap_utf7(folder))
         imap.uid("store", str(uid), "+FLAGS" if seen else "-FLAGS", "(\\Seen)")
         return "OK"
     finally:
@@ -587,7 +597,7 @@ def prepare_reply(uid: int, body: str, account: str = "", folder: str = "INBOX",
     acc = get_account(account or None, current_user())
     imap = _imap(acc)
     try:
-        imap.select(folder, readonly=True)
+        imap.select(_imap_utf7(folder), readonly=True)
         typ, data = imap.uid("fetch", str(uid), "(RFC822)")
         if typ != "OK" or not data or not data[0]:
             return "E-mail original introuvable."

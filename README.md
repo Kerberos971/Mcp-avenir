@@ -29,11 +29,26 @@ python server.py                         # écoute sur MCP_PORT (8080 par défau
 
 Variables d'environnement (voir `.env.example`) : `MCP_TOKEN`, `ADMIN_PASSWORD`, `DATA_DIR`, `MCP_PORT`, `MISTRAL_API_KEY` (facultatif), `CLOUDFLARE_TUNNEL_TOKEN` (compose uniquement).
 
+## Déploiement semi-automatique (NAS en SSH)
+
+```bash
+ssh <nas>
+cd /volume1/docker/mcp-avenir    # dépôt cloné
+./deploy.sh                      # crée le .env en interactif au 1er lancement, build, up, smoke test
+./deploy.sh --rollback           # revient à l'image précédente
+```
+
+## Mises à jour automatisées et testées
+
+- **Dependabot** (`.github/dependabot.yml`, hebdomadaire) ouvre une PR par dépendance ; la **CI** (`.github/workflows/ci.yml`) lance les 35 tests (unitaires + intégration) sur chaque PR et chaque push → seules les mises à jour prouvées passent.
+- **Pseudo-serveur o2switch** (`tests/mock_o2switch.py`) : IMAP 993 / SMTP 465 / CalDAV 2080 mockés, utilisés par `tests/test_integration_mock.py` (lecture mail, prepare→confirm avec archivage Brouillons/Envoyés, reply, création d'événement CalDAV). En local : `docker compose --profile test up -d mock`.
+- **Staging** : `docker compose --profile staging up -d mcp-staging` (port 8081, volume séparé) pour valider en quasi-réel avant prod.
+
 ## Tests
 
 ```bash
-python -m pytest tests/ -q
-```
+pip install -r requirements-dev.txt
+python -m pytest tests/ -q     # 35 tests : 31 unitaires + 4 intégration (mock)
 
 Tests unitaires **sans réseau** (IMAP/SMTP/CalDAV mockés) : construction MIME (`multipart/alternative` > `text/plain` + `multipart/related` > `text/html` + `image/png` avec `Content-ID: mcp-logo`), signature texte+HTML, flux `prepare → confirm / cancel / expiration 48 h`, `_parse_date`, `_find_folder`, extraction de pièces jointes, API admin (auth, CRUD comptes, `/api/pending`).
 

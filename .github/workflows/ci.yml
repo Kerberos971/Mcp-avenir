@@ -1,0 +1,26 @@
+name: CI — batterie de tests
+
+on:
+  pull_request:
+  push:
+    branches: [main, vibe/*]
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Installation des dépendances
+        run: |
+          pip install -r requirements.txt -r requirements-dev.txt
+      - name: Batterie de tests (unitaires + intégration pseudo-serveur mocké)
+        run: python -m pytest tests/ -q
+      - name: Vérification syntaxe + aucun secret commité
+        run: |
+          python -m py_compile server.py
+          if git log -p | grep -iE '^\+.*(TOKEN|PASSWORD|API_KEY)\s*=\s*["'"'"'][^"'"'"'<]{8,}'; then
+            echo "Secret potentiel détecté dans l'historique" >&2; exit 1
+          fi

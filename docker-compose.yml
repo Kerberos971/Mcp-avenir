@@ -8,6 +8,32 @@ services:
       - mcp-data:/data
     restart: unless-stopped
 
+  # Staging quasi-réel : même image sur le port 8081, à valider avant prod
+  # Lancer avec : docker compose --profile staging up -d mcp-staging
+  mcp-staging:
+    build: .
+    env_file: .env
+    profiles: ["staging"]
+    ports:
+      - "8081:8080"
+    volumes:
+      - mcp-data-staging:/data
+    restart: unless-stopped
+
+  # Pseudo-serveur o2switch (IMAP 993 / SMTP 465 / CalDAV 2080) pour tests locaux
+  # Lancer avec : docker compose --profile test up -d mock
+  mock:
+    image: python:3.12-slim
+    profiles: ["test"]
+    working_dir: /mock
+    volumes:
+      - ./tests/mock_o2switch.py:/mock/mock_o2switch.py:ro
+    command: python /mock/mock_o2switch.py --imap-port 993 --smtp-port 465 --caldav-port 2080
+    ports:
+      - "993:993"
+      - "465:465"
+      - "2080:2080"
+
   cloudflared:
     image: cloudflare/cloudflared:latest
     command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
@@ -15,3 +41,4 @@ services:
 
 volumes:
   mcp-data:
+  mcp-data-staging:
