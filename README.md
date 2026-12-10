@@ -6,7 +6,7 @@ Serveur **MCP** (Model Context Protocol) pour les messageries **o2switch** (IMAP
 
 | Route    | Rôle                                                        | Authentification                  |
 |----------|-------------------------------------------------------------|-----------------------------------|
-| `/mcp`   | Serveur MCP (streamable HTTP)                               | `Authorization: Bearer MCP_TOKEN` |
+| `/mcp`   | Serveur MCP (streamable HTTP)                               | `Authorization: Bearer <token user>` |
 | `/admin` | Page web de gestion (comptes, signatures, envois en attente) | `ADMIN_PASSWORD` (champ de login)  |
 | `/api/*` | API JSON utilisée par la page d'admin                       | en-tête `X-Admin-Password`        |
 
@@ -68,6 +68,12 @@ Sur Synology : Container Manager → Projet → créer depuis ce `docker-compose
 - **Brouillons** : les brouillons préparés s'accumulent côté cPanel ; les envois en attente sont purgés après 48 h.
 - **CalDAV** : URL de la forme `https://<serveur>.o2switch.net:2080`, calendrier par défaut à ajuster (`caldav_calendar`) — `account_test` liste les calendriers disponibles.
 - **Grosses pièces jointes** : timeout `imap.uid("fetch")` à surveiller sur les PDF/XLSX volumineux.
+
+## Utilisateurs et partage de comptes
+
+- Chaque utilisateur Le Chat a **son propre Bearer token** (créé dans `/admin` → « Utilisateurs MCP », token affiché une seule fois, régénérable). Le `MCP_TOKEN` du `.env` reste le super-admin (bootstrap).
+- Un user ne voit et n'utilise **que les comptes partagés avec lui** (bouton « Partager » sur chaque compte) : `list_accounts`, `list_pending` et le paramètre `account` des outils sont filtrés ; un compte non partagé renvoie une erreur explicite.
+- Les envois en attente (`pending_sends`) sont eux aussi filtrés par user.
 
 ## Sécurité
 

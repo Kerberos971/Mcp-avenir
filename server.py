@@ -109,6 +109,26 @@ def init_db():
                 expires_at TEXT NOT NULL
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                label TEXT UNIQUE NOT NULL,
+                token TEXT UNIQUE NOT NULL,
+                is_admin INTEGER DEFAULT 0,
+                enabled INTEGER DEFAULT 1
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS account_shares (
+                account_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                PRIMARY KEY (account_id, user_id)
+            )
+        """)
+        # user super-admin seedé depuis MCP_TOKEN (bootstrap)
+        conn.execute(
+            "INSERT OR IGNORE INTO users (label, token, is_admin, enabled) VALUES ('admin', ?, 1, 1)",
+            (MCP_TOKEN,))
         # migration douce si la base existe déjà
         for col, ddl in (
             ("signature_html", "ALTER TABLE accounts ADD COLUMN signature_html TEXT DEFAULT ''"),
@@ -120,15 +140,44 @@ def init_db():
             except sqlite3.OperationalError:
                 pass  # colonne déjà présente
 
-def get_account(label: Optional[str] = None) -> sqlite3.Row:
+import contextvars
+
+_current_user = contextvars.ContextVar("mcp_current_user", default=None)
+
+def user_for_token(token: str) -> Optional[sqlite3.Row]:
+    """Résout un Bearer token vers un user actif (None si inconnu)."""
     with db() as conn:
-        if label:
+        return conn.execute("SELECT * FROM users WHERE token = ? AND enabled = 1", (token,)).fetchone()
+
+def current_user() -> sqlite3.Row:
+    """User de la requête courante (middleware), ou super-admin hors requête HTTP."""
+    user = _current_user.get()
+    if user is not None:
+        return user
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM users WHERE is_admin = 1 AND enabled = 1 ORDER BY id LIMIT 1").fetchone()
+
+def get_account(label: Optional[str] = None, user: Optional[sqlite3.Row] = None) -> sqlite3.Row:
+    """Compte actif, restreint aux comptes partagés avec l'user (sauf super-admin)."""
+    user = user or current_user()
+    with db() as conn:
+        if user is not None and not user["is_admin"]:
+            base = ("SELECT a.* FROM accounts a JOIN account_shares s ON s.account_id = a.id "
+                    "WHERE s.user_id = ? AND a.enabled = 1")
+            params = [user["id"]]
+            if label:
+                row = conn.execute(base + " AND a.label = ?", params + [label]).fetchone()
+            else:
+                row = conn.execute(base + " ORDER BY a.id LIMIT 1", params).fetchone()
+        elif label:
             row = conn.execute("SELECT * FROM accounts WHERE label = ? AND enabled = 1", (label,)).fetchone()
         else:
             row = conn.execute("SELECT * FROM accounts WHERE enabled = 1 ORDER BY id LIMIT 1").fetchone()
         if not row:
             raise RuntimeError(
-                "Aucun compte configuré." if not label else f"Compte « {label} » introuvable. "
+                "Aucun compte configuré ou partagé avec vous." if not label else
+                f"Compte « {label} » introuvable ou non partagé avec vous. "
                 "Ajoutez-le depuis la page d'administration /admin."
             )
         return row
@@ -323,7 +372,7 @@ def _save_sent_copy(acc: sqlite3.Row, msg: EmailMessage):
 @mcp.tool()
 def list_emails(account: str = "", folder: str = "INBOX", filter: str = "unread", limit: int = 15) -> str:
     """Liste les e-mails d'un compte. filter : 'unread', 'all', 'today' ou 'from:adresse'."""
-    acc = get_account(account or None)
+    acc = get_account(account or None, current_user())
     tz = local_tz(acc["tz_offset"])
     criteria = {
         "unread": "UNSEEN",
@@ -353,7 +402,7 @@ def list_emails(account: str = "", folder: str = "INBOX", filter: str = "unread"
 @mcp.tool()
 def search_emails(query: str, account: str = "", folder: str = "INBOX", limit: int = 20) -> str:
     """Recherche plein texte (objet, expéditeur, corps) dans les 200 derniers e-mails."""
-    acc = get_account(account or None)
+    acc = get_account(account or None, current_user())
     imap = _imap(acc)
     try:
         imap.select(folder, readonly=True)
@@ -377,7 +426,7 @@ def search_emails(query: str, account: str = "", folder: str = "INBOX", limit: i
 @mcp.tool()
 def read_email(uid: int, account: str = "", folder: str = "INBOX", mark_seen: bool = True) -> str:
     """Retourne le contenu complet d'un e-mail par son UID, avec la liste de ses pièces jointes."""
-    acc = get_account(account or None)
+    acc = get_account(account or None, current_user())
     imap = _imap(acc)
     try:
         imap.select(folder, readonly=not mark_seen)
@@ -403,7 +452,7 @@ def read_attachment(uid: int, attachment: str, account: str = "", folder: str = 
     """Extrait et lit le contenu d'une pièce jointe d'un e-mail.
     attachment : nom du fichier (ex. "devis.pdf") ou position ("1", "2"...).
     Formats lus : PDF, DOCX, XLSX, CSV, texte, images (OCR Mistral si MISTRAL_API_KEY)."""
-    acc = get_account(account or None)
+    acc = get_account(account or None, current_user())
     imap = _imap(acc)
     try:
         imap.select(folder, readonly=True)
@@ -508,7 +557,7 @@ def _ocr_mistral(payload: bytes, filename: str, max_chars: int) -> str:
 @mcp.tool()
 def mark_email(uid: int, seen: bool = True, account: str = "", folder: str = "INBOX") -> str:
     """Marque un e-mail lu/non lu."""
-    acc = get_account(account or None)
+    acc = get_account(account or None, current_user())
     imap = _imap(acc)
     try:
         imap.select(folder)
@@ -525,7 +574,7 @@ def prepare_send(to: str, subject: str, body: str, account: str = "", cc: str = 
     L'e-mail ne partira QUE si le client confirme, via confirm_send(code).
     Toujours : montrer l'aperçu au client, obtenir sa confirmation explicite, puis confirmer.
     Une copie est déposée dans ses Brouillons."""
-    acc = get_account(account or None)
+    acc = get_account(account or None, current_user())
     code = _store_pending(acc, "send", to, subject, body, cc, bcc)
     _save_draft_copy(acc, _compose(acc, body, subject, to, cc, bcc))
     return _preview(acc, code, to, subject, body, cc)
@@ -535,7 +584,7 @@ def prepare_reply(uid: int, body: str, account: str = "", folder: str = "INBOX",
     """PREPARE une réponse à un e-mail (UID) sans l'envoyer. Retourne un aperçu avec un code.
     L'e-mail ne partira QUE si le client confirme via confirm_send(code).
     Toujours : montrer l'aperçu, obtenir sa confirmation explicite, puis confirmer."""
-    acc = get_account(account or None)
+    acc = get_account(account or None, current_user())
     imap = _imap(acc)
     try:
         imap.select(folder, readonly=True)
@@ -564,7 +613,7 @@ def prepare_reply(uid: int, body: str, account: str = "", folder: str = "INBOX",
 def confirm_send(code: str, account: str = "") -> str:
     """ENVOIE un e-mail préparé. N'appeler QUE si le client a explicitement confirmé
     l'aperçu correspondant à ce code (CONF-XXXXX). Sinon, utiliser cancel_send."""
-    acc = get_account(account or None)
+    acc = get_account(account or None, current_user())
     with db() as conn:
         row = conn.execute("SELECT * FROM pending_sends WHERE code = ?", (code,)).fetchone()
         if not row:
@@ -593,15 +642,21 @@ def cancel_send(code: str) -> str:
 @mcp.tool()
 def list_pending(account: str = "") -> str:
     """Liste les e-mails préparés en attente de confirmation, avec leur code."""
+    user = current_user()
     with db() as conn:
-        if account:
-            rows = conn.execute(
-                "SELECT p.code, a.label, p.to_addr, p.subject, p.created_at, p.expires_at "
-                "FROM pending_sends p JOIN accounts a ON a.id = p.account_id WHERE a.label = ?", (account,)).fetchall()
+        base = ("SELECT p.code, a.label, p.to_addr, p.subject, p.created_at, p.expires_at "
+                "FROM pending_sends p JOIN accounts a ON a.id = p.account_id")
+        if user is not None and not user["is_admin"]:
+            base += " JOIN account_shares s ON s.account_id = a.id AND s.user_id = ?"
+            params = [user["id"]]
+            if account:
+                rows = conn.execute(base + " WHERE a.label = ?", params + [account]).fetchall()
+            else:
+                rows = conn.execute(base, params).fetchall()
+        elif account:
+            rows = conn.execute(base + " WHERE a.label = ?", (account,)).fetchall()
         else:
-            rows = conn.execute(
-                "SELECT p.code, a.label, p.to_addr, p.subject, p.created_at, p.expires_at "
-                "FROM pending_sends p JOIN accounts a ON a.id = p.account_id").fetchall()
+            rows = conn.execute(base).fetchall()
     return json.dumps([dict(r) for r in rows], ensure_ascii=False, indent=1)
 
 # ------------------------------------------------------------------ outils MCP : agenda
@@ -622,7 +677,7 @@ def _calendar(acc: sqlite3.Row):
 @mcp.tool()
 def list_events(start: str, end: str, account: str = "") -> str:
     """Liste les événements de l'agenda entre deux dates (YYYY-MM-DD ou YYYY-MM-DD HH:MM)."""
-    acc = get_account(account or None)
+    acc = get_account(account or None, current_user())
     tz = local_tz(acc["tz_offset"])
     events = _calendar(acc).search(start=_parse_date(start, tz), end=_parse_date(end, tz), event=True, expand=True)
     results = []
@@ -645,7 +700,7 @@ def create_event(summary: str, start: str, end: str, account: str = "",
                  description: str = "", location: str = "", attendees: str = "") -> str:
     """Crée un événement dans l'agenda partagé (synchronisé iPhone).
     attendees : e-mails séparés par des virgules."""
-    acc = get_account(account or None)
+    acc = get_account(account or None, current_user())
     tz = local_tz(acc["tz_offset"])
     cal = _calendar(acc)
     ev = cal.save_event(
@@ -663,13 +718,13 @@ def create_event(summary: str, start: str, end: str, account: str = "",
 @mcp.tool()
 def delete_event(uid: str, account: str = "") -> str:
     """Supprime un événement par son UID."""
-    _calendar(get_account(account or None)).event_by_uid(uid).delete()
+    _calendar(get_account(account or None, current_user())).event_by_uid(uid).delete()
     return f"Événement {uid} supprimé."
 
 @mcp.tool()
 def find_free_slots(day: str, account: str = "", from_hour: int = 8, to_hour: int = 19, slot_minutes: int = 60) -> str:
     """Trouve les créneaux libres d'une journée (YYYY-MM-DD)."""
-    acc = get_account(account or None)
+    acc = get_account(account or None, current_user())
     tz = local_tz(acc["tz_offset"])
     day_dt = _parse_date(day, tz)
     busy = []
@@ -687,9 +742,16 @@ def find_free_slots(day: str, account: str = "", from_hour: int = 8, to_hour: in
 
 @mcp.tool()
 def list_accounts() -> str:
-    """Liste les comptes configurés (étiquettes), pour le paramètre account des autres outils."""
+    """Liste les comptes partagés avec vous (paramètre account des autres outils)."""
+    user = current_user()
     with db() as conn:
-        rows = conn.execute("SELECT label, mail_user, enabled FROM accounts ORDER BY id").fetchall()
+        if user is not None and not user["is_admin"]:
+            rows = conn.execute(
+                "SELECT a.label, a.mail_user, a.enabled FROM accounts a "
+                "JOIN account_shares s ON s.account_id = a.id "
+                "WHERE s.user_id = ? ORDER BY a.id", (user["id"],)).fetchall()
+        else:
+            rows = conn.execute("SELECT label, mail_user, enabled FROM accounts ORDER BY id").fetchall()
     return json.dumps([dict(r) for r in rows], ensure_ascii=False)
 
 # -------------------------------------------------------------- API d'administration
@@ -799,6 +861,89 @@ async def pending_cancel(request: Request):
         cur = conn.execute("DELETE FROM pending_sends WHERE code = ?", (code,))
     return JSONResponse({"ok": bool(cur.rowcount)})
 
+async def users_api(request: Request):
+    if not await _check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    with db() as conn:
+        rows = conn.execute("SELECT id, label, is_admin, enabled FROM users ORDER BY id").fetchall()
+    return JSONResponse([dict(r) for r in rows])
+
+async def user_create(request: Request):
+    if not await _check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    data = await request.json()
+    label = str(data.get("label", "")).strip()
+    if not label:
+        return JSONResponse({"error": "label requis"}, status_code=400)
+    token = secrets.token_hex(24)
+    try:
+        with db() as conn:
+            conn.execute("INSERT INTO users (label, token, is_admin, enabled) VALUES (?, ?, 0, 1)",
+                         (label, token))
+    except sqlite3.IntegrityError:
+        return JSONResponse({"error": "Ce label existe déjà"}, status_code=409)
+    # le token n'est renvoyé qu'une fois, à l'admin, pour configurer le connecteur Le Chat
+    return JSONResponse({"ok": True, "label": label, "token": token}, status_code=201)
+
+async def user_update(request: Request):
+    if not await _check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    data = await request.json()
+    with db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (int(request.path_params["id"]),)).fetchone()
+        if not row or row["is_admin"]:
+            return JSONResponse({"error": "modification du super-admin interdite"}, status_code=400)
+        if "enabled" in data:
+            conn.execute("UPDATE users SET enabled = ? WHERE id = ?", (int(data["enabled"]), row["id"]))
+    return JSONResponse({"ok": True})
+
+async def user_regenerate(request: Request):
+    if not await _check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    token = secrets.token_hex(24)
+    with db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (int(request.path_params["id"]),)).fetchone()
+        if not row or row["is_admin"]:
+            return JSONResponse({"error": "régénération du super-admin interdite"}, status_code=400)
+        conn.execute("UPDATE users SET token = ? WHERE id = ?", (token, row["id"]))
+    return JSONResponse({"ok": True, "token": token})
+
+async def user_delete(request: Request):
+    if not await _check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    with db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (int(request.path_params["id"]),)).fetchone()
+        if not row or row["is_admin"]:
+            return JSONResponse({"error": "suppression du super-admin interdite"}, status_code=400)
+        conn.execute("DELETE FROM account_shares WHERE user_id = ?", (row["id"],))
+        conn.execute("DELETE FROM users WHERE id = ?", (row["id"],))
+    return JSONResponse({"ok": True})
+
+async def shares_get(request: Request):
+    if not await _check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT u.id, u.label FROM account_shares s JOIN users u ON u.id = s.user_id "
+            "WHERE s.account_id = ?", (int(request.path_params["id"]),)).fetchall()
+    return JSONResponse([dict(r) for r in rows])
+
+async def shares_put(request: Request):
+    if not await _check_admin(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    account_id = int(request.path_params["id"])
+    data = await request.json()
+    user_ids = [int(u) for u in data.get("user_ids", [])]
+    with db() as conn:
+        if not conn.execute("SELECT 1 FROM accounts WHERE id = ?", (account_id,)).fetchone():
+            return JSONResponse({"error": "compte introuvable"}, status_code=404)
+        conn.execute("DELETE FROM account_shares WHERE account_id = ?", (account_id,))
+        for uid in user_ids:
+            if conn.execute("SELECT 1 FROM users WHERE id = ?", (uid,)).fetchone():
+                conn.execute("INSERT OR IGNORE INTO account_shares (account_id, user_id) VALUES (?, ?)",
+                             (account_id, uid))
+    return JSONResponse({"ok": True})
+
 # ------------------------------------------------------------- page d'administration
 
 ADMIN_HTML = """<!DOCTYPE html>
@@ -852,6 +997,14 @@ ADMIN_HTML = """<!DOCTYPE html>
   <button onclick="addAccount()">Ajouter</button>
   <p class="hint">IMAP/SMTP : onglet « Configurer un client de messagerie » du webmail o2switch. CalDAV : cPanel, « Configurer les calendriers et les contacts ».</p>
 </div>
+<div class="card">
+  <h1>Utilisateurs MCP (connecteurs Le Chat)</h1>
+  <div id="users"></div>
+  <div class="row"><div><label>Nouvel utilisateur</label><input id="f_user_label" placeholder="ex: melodie"></div>
+  <div style="min-width:220px"><button onclick="addUser()">Créer</button></div></div>
+  <p class="hint">Le token Bearer n'est affiché qu'à la création : collez-le dans le connecteur MCP du Le Chat de cet utilisateur. URL commune : <b>/mcp</b>.</p>
+  <p id="new-token" class="status ok"></p>
+</div>
 </div>
 <script>
 let PW='';
@@ -868,15 +1021,18 @@ async function refresh(){
   for(const a of accs){const d=document.createElement('div');d.className='acc';d.id='acc'+a.id;
     d.innerHTML=`
     <div class="head"><div><b>${a.label}</b> - ${a.mail_user}${a.enabled?'':' (désactivé)'}<div class="status" id="st${a.id}"></div></div>
-    <div><button class="sec" onclick="test(${a.id})">Tester</button> <button class="sec" onclick="toggle(${a.id})">Signature / logo</button> <button class="sec" onclick="del(${a.id})">Supprimer</button></div></div>
+    <div><button class="sec" onclick="test(${a.id})">Tester</button> <button class="sec" onclick="toggle(${a.id})">Signature / logo</button> <button class="sec" onclick="del(${a.id})">Supprimer</button> <button class="sec" onclick="toggleShare(${a.id})">Partager</button></div></div>
     <div class="collapsible">
       <label>Signature HTML (logo, coordonnées - ajoutée à chaque e-mail envoyé)</label>
       <textarea id="sig${a.id}" placeholder="&lt;p&gt;Fabienne XXX&lt;br&gt;Avenir Service - 06 XX XX XX XX&lt;br&gt;avenir-service.fr&lt;/p&gt;">${(a.signature_html||'').replace(/</g,'&lt;')}</textarea>
       <label>Logo de la signature (image ${a.has_logo?'déjà enregistrée':''})</label>
       <input type="file" accept="image/png,image/jpeg" onchange="logo(${a.id},this)">
       <button onclick="saveSig(${a.id})">Enregistrer la signature</button>
-    </div>`;
+    </div>
+    <div class="collapsible" id="share${a.id}"><label>Utilisateurs autorisés sur ce compte</label><div id="share-list${a.id}"></div>
+      <button onclick="saveShares(${a.id})">Enregistrer le partage</button></div>`;
     el.appendChild(d)}
+  renderUsers();
 }
 async function test(id){const st=document.getElementById('st'+id);st.textContent='Test en cours...';st.className='status';const r=await api('/api/accounts/'+id+'/test',{method:'POST'});st.textContent='IMAP : '+r.imap+'\nSMTP : '+r.smtp+'\nCalDAV : '+r.caldav;st.className='status '+(r.imap==='OK'?'ok':'err')}
 async function del(id){if(!confirm('Supprimer ce compte ?'))return;await api('/api/accounts/'+id,{method:'DELETE'});refresh()}
@@ -885,6 +1041,35 @@ function toggle(id){document.getElementById('acc'+id).classList.toggle('open')}
 async function saveSig(id){const sig=document.getElementById('sig'+id).value;const r=await api('/api/accounts/'+id,{method:'PUT',body:JSON.stringify({signature_html:sig})});if(r.error)alert(r.error);else{alert('Signature enregistrée');refresh()}}
 async function logo(id,input){const f=input.files[0];if(!f)return;const b64=await new Promise(res=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.readAsDataURL(f)});
   const r=await api('/api/accounts/'+id,{method:'PUT',body:JSON.stringify({logo_base64:b64,logo_mime:f.type})});if(r.error)alert(r.error);else alert('Logo enregistré')}
+async function renderUsers(){
+  const users=await api('/api/users');const el=document.getElementById('users');
+  el.innerHTML=users.length?'':'<p>Aucun utilisateur.</p>';
+  for(const u of users){const d=document.createElement('div');d.className='acc';
+    d.innerHTML=`<div class="head"><div><b>${u.label}</b>${u.is_admin?' (super-admin)':''}${u.enabled?'':' (désactivé)'}</div>
+    <div>${u.is_admin?'':'<button class="sec" onclick="regenUser(${u.id})">Régénérer le token</button> <button class="sec" onclick="toggleUser(${u.id},${u.enabled?0:1})">${u.enabled?'Désactiver':'Activer'}</button> <button class="sec" onclick="delUser(${u.id})">Supprimer</button>'}</div></div>`;
+    el.appendChild(d)}
+}
+async function addUser(){const r=await api('/api/users',{method:'POST',body:JSON.stringify({label:document.getElementById('f_user_label').value})});
+  if(r.error){alert(r.error);return}
+  document.getElementById('new-token').textContent='Token de '+r.label+' (à copier maintenant) : '+r.token;
+  renderUsers()}
+async function regenUser(id){const r=await api('/api/users/'+id+'/regenerate',{method:'POST'});
+  if(r.error){alert(r.error);return}
+  document.getElementById('new-token').textContent='Nouveau token (à copier maintenant) : '+r.token;renderUsers()}
+async function toggleUser(id,enabled){await api('/api/users/'+id,{method:'PUT',body:JSON.stringify({enabled})});renderUsers()}
+async function delUser(id){if(!confirm('Supprimer cet utilisateur ? Ses partages seront supprimés.'))return;await api('/api/users/'+id,{method:'DELETE'});renderUsers()}
+async function toggleShare(id){const el=document.getElementById('acc'+id);el.classList.toggle('open');
+  const [users,shares]=await Promise.all([api('/api/users'),api('/api/accounts/'+id+'/shares')]);
+  const box=document.getElementById('share-list'+id);box.innerHTML='';
+  const shared=new Set(shares.map(s=>s.id));
+  for(const u of users){if(u.is_admin)continue;
+    const cb=document.createElement('input');cb.type='checkbox';cb.checked=shared.has(u.id);cb.id='sh'+id+'_'+u.id;cb.style.width='auto';
+    const lab=document.createElement('label');lab.style.display='inline';lab.textContent=' '+u.label;
+    const row=document.createElement('div');row.append(cb,lab);box.appendChild(row)}}
+async function saveShares(id){const users=await api('/api/users');
+  const ids=users.filter(u=>{const cb=document.getElementById('sh'+id+'_'+u.id);return cb&&cb.checked}).map(u=>u.id);
+  const r=await api('/api/accounts/'+id+'/shares',{method:'PUT',body:JSON.stringify({user_ids:ids})});
+  if(r.error)alert(r.error);else alert('Partage enregistré')}
 async function addAccount(){const v=id=>document.getElementById(id).value;const body={label:v('f_label'),mail_host:v('f_host'),mail_user:v('f_user'),mail_password:v('f_pass'),caldav_url:v('f_curl'),caldav_calendar:v('f_cal')||'calendar',tz_offset:v('f_tz')||'+01:00'};const r=await api('/api/accounts',{method:'POST',body:JSON.stringify(body)});if(r.error){alert(r.error);return}refresh()}
 setInterval(refresh,30000);
 </script></body></html>"""
@@ -898,18 +1083,30 @@ init_db()
 
 mcp_app = mcp.streamable_http_app()
 
-from starlette.middleware.base import BaseHTTPMiddleware
+class AuthASGIMiddleware:
+    """Bearer token obligatoire pour /mcp (résolu en user), mot de passe admin pour /api.
+    Middleware ASGI pur : le contextvar posé ici est propagé aux outils MCP (même tâche)."""
+    def __init__(self, app):
+        self.app = app
 
-class AuthMiddleware(BaseHTTPMiddleware):
-    """Bearer token obligatoire pour /mcp, mot de passe admin pour /api."""
-    async def dispatch(self, request, call_next):
-        path = request.url.path
-        if path.startswith("/mcp"):
-            if request.headers.get("Authorization") != f"Bearer {MCP_TOKEN}":
-                return JSONResponse({"error": "unauthorized"}, status_code=401)
-        elif path.startswith("/api") and request.headers.get("X-Admin-Password") != ADMIN_PASSWORD:
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
-        return await call_next(request)
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
+            if path.startswith("/mcp"):
+                token = headers.get("authorization", "")
+                token = token[7:] if token.startswith("Bearer ") else ""
+                user = user_for_token(token)
+                if user is None:
+                    resp = JSONResponse({"error": "unauthorized"}, status_code=401)
+                    await resp(scope, receive, send)
+                    return
+                _current_user.set(user)
+            elif path.startswith("/api") and headers.get("x-admin-password") != ADMIN_PASSWORD:
+                resp = JSONResponse({"error": "unauthorized"}, status_code=401)
+                await resp(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
 
 from contextlib import asynccontextmanager
 
@@ -929,9 +1126,16 @@ app = Starlette(routes=[
     Route("/api/accounts/{id}/test", account_test, methods=["POST"]),
     Route("/api/pending", pending_api, methods=["GET"]),
     Route("/api/pending/{code}/cancel", pending_cancel, methods=["POST"]),
+    Route("/api/users", users_api, methods=["GET"]),
+    Route("/api/users", user_create, methods=["POST"]),
+    Route("/api/users/{id}", user_update, methods=["PUT"]),
+    Route("/api/users/{id}", user_delete, methods=["DELETE"]),
+    Route("/api/users/{id}/regenerate", user_regenerate, methods=["POST"]),
+    Route("/api/accounts/{id}/shares", shares_get, methods=["GET"]),
+    Route("/api/accounts/{id}/shares", shares_put, methods=["PUT"]),
     Mount("/", app=mcp_app),
 ], lifespan=lifespan)
-app.add_middleware(AuthMiddleware)
+app = AuthASGIMiddleware(app)
 
 if __name__ == "__main__":
     import uvicorn

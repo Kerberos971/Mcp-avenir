@@ -19,7 +19,9 @@ def _base_propre():
     server.init_db()
     with server.db() as conn:
         conn.execute("DELETE FROM pending_sends")
+        conn.execute("DELETE FROM account_shares")
         conn.execute("DELETE FROM accounts")
+        conn.execute("DELETE FROM users WHERE is_admin = 0")
     yield
 
 

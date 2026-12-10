@@ -22,7 +22,7 @@ pour justifier les choix de versions et les zones à surveiller.
 
 ## 2. Points de vigilance architecture
 
-- **Jeton statique `MCP_TOKEN`** : un seul Bearer partagé entre Le Chat (client + assistante). Compromis = accès total au serveur MCP. Le faire tourner = redéployer + reconfigurer les connecteurs. Ne jamais le commiter (`.env` git-ignoré, vérifié via `git log -p`).
+- **Tokens par utilisateur** : chaque user Le Chat a son propre Bearer (table `users`), avec partage de comptes (`account_shares`). Seul le super-admin (`MCP_TOKEN` du `.env`) voit tous les comptes. Compromis d'un token = révoquer/régénérer ce seul user dans `/admin`, sans toucher aux autres. Ne jamais commiter les tokens (`.env` git-ignoré, vérifié via `git log -p`).
 - **Mot de passe admin `ADMIN_PASSWORD`** transmis en en-tête `X-Admin-Password` à chaque appel `/api/*` : acceptable uniquement parce que tout passe en **HTTPS** via le tunnel Cloudflare (TLS 1.2+). Ne jamais exposer le port 8080 directement sur Internet (pas d'ouverture de port côté box).
 - **DNS rebinding** : le SDK MCP < 1.23 n'activait pas la protection par défaut (GHSA-9h52). Atténué ici par le Bearer obligatoire sur `/mcp`, mais ne pas ouvrir le port en direct.
 - **DoS par accumulation de sessions MCP** (GHSA-84m7, corrigé en 1.30.0) : le pin `mcp>=1.30,<2` est impératif ; Cloudflare ajoute une couche de filtrage en amont.
