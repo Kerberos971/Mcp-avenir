@@ -1,0 +1,7 @@
+mcp
+caldav
+uvicorn
+beautifulsoup4
+pypdf
+python-docx
+openpyxl
