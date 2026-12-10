@@ -53,13 +53,13 @@ Sur Synology : Container Manager → Projet → créer depuis ce `docker-compose
 
 1. Cloudflare Zero Trust → Networks → Tunnels → créer un tunnel, récupérer le **token**.
 2. Renseigner `CLOUDFLARE_TUNNEL_TOKEN` dans `.env`.
-3. Ajouter une route publique : `mcp.vp2m.fr` → `http://mcp:8080`.
-4. Test public : `POST https://mcp.vp2m.fr/mcp` avec `Authorization: Bearer $MCP_TOKEN` (JSON-RPC `tools/list`).
+3. Ajouter une route publique : `mcp.vp2m.cloud` → `http://mcp:8080`.
+4. Test public : `POST https://mcp.vp2m.cloud/mcp` avec `Authorization: Bearer $MCP_TOKEN` (JSON-RPC `tools/list`).
 
 ## Enregistrement du connecteur dans Le Chat
 
 1. Dans Mistral Le Chat (compte du client et de l'assistante) → Connecteurs → ajouter un connecteur MCP.
-2. URL : `https://mcp.vp2m.fr/mcp` — Auth : Bearer → `MCP_TOKEN`.
+2. URL : `https://mcp.vp2m.cloud/mcp` — Auth : Bearer → `MCP_TOKEN`.
 3. Parcours de bout en bout : lire un e-mail, préparer une réponse (`prepare_reply` → aperçu + code), **confirmation explicite du client**, `confirm_send`, création d'un événement (`create_event`) visible sur l'iPhone (abonnement CalDAV).
 
 ## Points de vigilance o2switch
