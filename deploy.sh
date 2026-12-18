@@ -42,9 +42,6 @@ if [ "${1:-}" = "--rollback" ]; then
   PREV=$(docker images --format '{{.ID}} {{.CreatedAt}}' | grep mcp-avenir | awk 'NR==2{print $1}')
   if [ -z "$PREV" ]; then echo "Aucune image précédente trouvée." >&2; exit 1; fi
   docker tag "$PREV" mcp-avenir:latest
-else
-  echo "== Build de l'image =="
-  docker build -t mcp-avenir:latest .
 fi
 
 if docker compose version >/dev/null 2>&1; then
@@ -55,8 +52,8 @@ else
   echo "ERREUR : ni 'docker compose' ni 'docker-compose' trouvé." >&2; exit 1
 fi
 
-echo "== Démarrage ($COMPOSE) =="
-$COMPOSE up -d mcp cloudflared
+echo "== Build + démarrage ($COMPOSE --build) =="
+$COMPOSE up -d --build mcp cloudflared
 sleep 5
 
 echo "== Smoke test local (tools/list via /mcp) =="
