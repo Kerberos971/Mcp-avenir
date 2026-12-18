@@ -1,0 +1,10 @@
+# mcp >= 1.30 requis : corrige GHSA-84m7 (accumulation de sessions -> DoS sur le
+# transport streamable HTTP) et GHSA-5h93 (redirections cross-origin du client HTTP).
+# <2 car FastMCP v1 (mcp.server.fastmcp) est renommé en v2.
+mcp>=1.30,<2
+caldav
+uvicorn
+beautifulsoup4
+pypdf
+python-docx
+openpyxl
