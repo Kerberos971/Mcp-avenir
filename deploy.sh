@@ -30,6 +30,13 @@ EOF
   echo ".env créé (chmod 600)."
 fi
 
+# garde : le token du tunnel est indispensable pour que cloudflared démarre
+if ! grep -q '^TUNNEL_TOKEN=..' .env; then
+  echo "ERREUR : TUNNEL_TOKEN vide dans .env — récupère le token du tunnel 'nas-aven' dans Cloudflare" >&2
+  echo "        (Zero Trust > Tunnels > nas-aven > onglet Docker) et relance." >&2
+  exit 1
+fi
+
 if [ "${1:-}" = "--rollback" ]; then
   echo "== Rollback sur l'image précédente =="
   PREV=$(docker images --format '{{.ID}} {{.CreatedAt}}' | grep mcp-avenir | awk 'NR==2{print $1}')
