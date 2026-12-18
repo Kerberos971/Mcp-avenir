@@ -39,8 +39,16 @@ else
   docker build -t mcp-avenir:latest .
 fi
 
-echo "== Démarrage (docker compose) =="
-docker compose up -d
+if docker compose version >/dev/null 2>&1; then
+  COMPOSE="docker compose"
+elif command -v docker-compose >/dev/null 2>&1; then
+  COMPOSE="docker-compose"   # DSM 6.2.4 (Container Manager)
+else
+  echo "ERREUR : ni 'docker compose' ni 'docker-compose' trouvé." >&2; exit 1
+fi
+
+echo "== Démarrage ($COMPOSE) =="
+$COMPOSE up -d
 sleep 5
 
 echo "== Smoke test local (tools/list via /mcp) =="
