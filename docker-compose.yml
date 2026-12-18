@@ -37,9 +37,10 @@ services:
 
   cloudflared:
     image: cloudflare/cloudflared:latest
-    entrypoint: ["/bin/sh", "-c"]
     env_file: .env
-    command: 'cloudflared tunnel --no-autoupdate run --token "$$CLOUDFLARE_TUNNEL_TOKEN"'
+    # image distroless (pas de shell) : cloudflared lit TUNNEL_TOKEN directement
+    # (TUNNEL_TOKEN est un alias posé dans le .env par deploy.sh)
+    command: tunnel --no-autoupdate run
     restart: unless-stopped
     restart: unless-stopped
 
