@@ -37,8 +37,10 @@ services:
 
   cloudflared:
     image: cloudflare/cloudflared:latest
+    entrypoint: ["/bin/sh", "-c"]
     env_file: .env
-    command: sh -c "cloudflared tunnel --no-autoupdate run --token "$${CLOUDFLARE_TUNNEL_TOKEN}""
+    command: 'cloudflared tunnel --no-autoupdate run --token "$$CLOUDFLARE_TUNNEL_TOKEN"'
+    restart: unless-stopped
     restart: unless-stopped
 
 volumes:
