@@ -1054,7 +1054,7 @@ async function refresh(){
     el.appendChild(d)}
   renderUsers();
 }
-async function test(id){const st=document.getElementById('st'+id);st.textContent='Test en cours...';st.className='status';const r=await api('/api/accounts/'+id+'/test',{method:'POST'});st.textContent='IMAP : '+r.imap+'\nSMTP : '+r.smtp+'\nCalDAV : '+r.caldav;st.className='status '+(r.imap==='OK'?'ok':'err')}
+async function test(id){const st=document.getElementById('st'+id);st.textContent='Test en cours...';st.className='status';const r=await api('/api/accounts/'+id+'/test',{method:'POST'});st.textContent='IMAP : '+r.imap+'\\nSMTP : '+r.smtp+'\\nCalDAV : '+r.caldav;st.className='status '+(r.imap==='OK'?'ok':'err')}
 async function del(id){if(!confirm('Supprimer ce compte ?'))return;await api('/api/accounts/'+id,{method:'DELETE'});refresh()}
 async function cancelPend(code){if(!confirm('Annuler cet envoi en attente ?'))return;await api('/api/pending/'+code+'/cancel',{method:'POST'});refresh()}
 function toggle(id){document.getElementById('acc'+id).classList.toggle('open')}
