@@ -48,23 +48,17 @@ else
 fi
 
 echo "== Démarrage ($COMPOSE) =="
-$COMPOSE up -d
+$COMPOSE up -d mcp cloudflared
 sleep 5
 
 echo "== Smoke test local (tools/list via /mcp) =="
 MCP_TOKEN=$(grep '^MCP_TOKEN=' .env | cut -d= -f2-)
-python3 - "$MCP_TOKEN" <<'EOF'
-import json, sys, urllib.request
-token = sys.argv[1]
-req = urllib.request.Request(
-    "http://127.0.0.1:8080/mcp", method="POST",
-    data=json.dumps({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-        "protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"deploy","version":"1"}}}).encode(),
-    headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json",
-             "Accept": "application/json, text/event-stream"})
-with urllib.request.urlopen(req, timeout=10) as r:
-    print("initialize ->", r.status, "(OK)")
-EOF
+INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"deploy","version":"1"}}}'
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:8080/mcp \
+  -H "Authorization: Bearer $MCP_TOKEN" -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" -d "$INIT")
+echo "smoke test initialize /mcp -> HTTP $CODE (attendu: 200)"
+[ "$CODE" = "200" ] || { echo "ECHEC du smoke test, voir: $COMPOSE logs mcp" >&2; exit 1; }
 
 echo
 echo "== Déployé. Admin : https://mcp.vp2m.cloud/admin   MCP : https://mcp.vp2m.cloud/mcp =="
