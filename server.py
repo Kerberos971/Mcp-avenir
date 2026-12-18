@@ -55,6 +55,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, HTMLResponse
 from starlette.routing import Route, Mount
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 # ------------------------------------------------------------------ configuration
 
@@ -63,7 +64,16 @@ ADMIN_PASSWORD = os.environ["ADMIN_PASSWORD"]
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "mcp.db")
 
-mcp = FastMCP("mail-agenda-o2switch")
+mcp = FastMCP(
+    "mail-agenda-o2switch",
+    host="0.0.0.0",
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*", "mcp.vp2m.cloud", "mcp.vp2m.cloud:*"],
+        allowed_origins=["http://127.0.0.1:*", "http://localhost:*",
+                         "https://mcp.vp2m.cloud", "https://mcp.vp2m.cloud:*"],
+    ),
+)
 
 # ------------------------------------------------------------------ base de données
 
