@@ -33,7 +33,12 @@ Variables d'environnement (voir `.env.example`) : `MCP_TOKEN`, `ADMIN_PASSWORD`,
 
 ```bash
 ssh <nas>
-cd /volume1/docker/mcp-avenir    # dépôt cloné
+cd /volume1/docker
+# dépôt PRIVÉ : cloner avec un Personal Access Token read-only (Settings > Developer settings
+# > Fine-grained tokens, scope repo Mcp-avenir, permission Contents: Read) :
+git clone -b vibe/session1-31902e https://<TOKEN>@github.com/Kerberos971/Mcp-avenir.git
+# (ou rendre le dépôt public : aucun secret n'y est commité, scan CI + scripts/check_secrets.sh)
+cd mcp-avenir
 ./deploy.sh                      # crée le .env en interactif au 1er lancement, build, up, smoke test
 ./deploy.sh --rollback           # revient à l'image précédente
 ```
