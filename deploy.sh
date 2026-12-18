@@ -16,7 +16,7 @@ if [ ! -f .env ]; then
   read -rsp "MCP_TOKEN (super-admin, sera aussi le token du connecteur Le Chat) : " MCP_TOKEN; echo
   read -rsp "ADMIN_PASSWORD (page /admin) : " ADMIN_PASSWORD; echo
   read -rsp "CLOUDFLARE_TUNNEL_TOKEN (Zero Trust > Tunnels) : " CF_TOKEN; echo
-  read -rs  "MISTRAL_API_KEY (OCR, facultatif, Entrée pour laisser vide) : " MISTRAL_KEY; echo
+  read -rsp "MISTRAL_API_KEY (OCR, facultatif, Entrée pour laisser vide) : " MISTRAL_KEY; echo
   cat > .env <<EOF
 MCP_TOKEN=$MCP_TOKEN
 ADMIN_PASSWORD=$ADMIN_PASSWORD
