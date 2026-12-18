@@ -1112,7 +1112,8 @@ class AuthASGIMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             path = scope.get("path", "")
-            headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
+            # en-têtes HTTP en latin-1 (les mots de passe accentués cassent l'utf-8)
+            headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
             if path.startswith("/mcp"):
                 token = headers.get("authorization", "")
                 token = token[7:] if token.startswith("Bearer ") else ""

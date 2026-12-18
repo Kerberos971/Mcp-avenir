@@ -80,3 +80,21 @@ def test_admin_page_html(client):
     assert r.status_code == 200
     assert "Avenir Service" in r.text
     assert "X-Admin-Password" in r.text  # la page envoie bien l'en-tête attendu
+
+
+def test_middleware_headers_latin1():
+    """Un mot de passe accentué (octet latin-1, ex. 0xf9='ù') ne doit pas crasher le middleware."""
+    import asyncio
+    import server
+    mdw = server.AuthASGIMiddleware(app=_dummy_app)
+    called = {}
+
+    async def _dummy_app(scope, receive, send):
+        called["ok"] = True
+
+    global _dummy_app
+    _dummy_app = _dummy_app
+    scope = {"type": "http", "path": "/api/pending",
+             "headers": [(b"x-admin-password", "motdepasseù".encode("latin-1"))]}
+    asyncio.run(mdw(scope, None, None))
+    assert called.get("ok") is True  # auth OK -> downstream appelé (pas de 500)
