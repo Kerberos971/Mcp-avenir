@@ -1065,8 +1065,8 @@ async function renderUsers(){
   const users=await api('/api/users');const el=document.getElementById('users');
   el.innerHTML=users.length?'':'<p>Aucun utilisateur.</p>';
   for(const u of users){const d=document.createElement('div');d.className='acc';
-    d.innerHTML=`<div class="head"><div><b>${u.label}</b>${u.is_admin?' (super-admin)':''}${u.enabled?'':' (désactivé)'}</div>
-    <div>${u.is_admin?'':'<button class="sec" onclick="regenUser(${u.id})">Régénérer le token</button> <button class="sec" onclick="toggleUser(${u.id},${u.enabled?0:1})">${u.enabled?'Désactiver':'Activer'}</button> <button class="sec" onclick="delUser(${u.id})">Supprimer</button>'}</div></div>`;
+    const actions=u.is_admin?'':'<button class="sec" onclick="regenUser('+u.id+')">Régénérer le token</button> <button class="sec" onclick="toggleUser('+u.id+','+(u.enabled?0:1)+')">'+(u.enabled?'Désactiver':'Activer')+'</button> <button class="sec" onclick="delUser('+u.id+')">Supprimer</button>';
+    d.innerHTML='<div class="head"><div><b>'+u.label+'</b>'+(u.is_admin?' (super-admin)':'')+(u.enabled?'':' (désactivé)')+'</div><div>'+actions+'</div></div>';
     el.appendChild(d)}
 }
 async function addUser(){const r=await api('/api/users',{method:'POST',body:JSON.stringify({label:document.getElementById('f_user_label').value})});
